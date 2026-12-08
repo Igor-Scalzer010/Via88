@@ -12,21 +12,41 @@ from typing import Literal
 
 import duckdb
 
-from road_safety.contracts import Catalog, Column, Dataset, Evidence, Filters, QuerySpec, Scalar
+from road_safety.contracts import (
+    Catalog,
+    Column,
+    Dataset,
+    Evidence,
+    Filters,
+    Metric,
+    MetricEvidence,
+    QuerySpec,
+    Scalar,
+)
+from road_safety.data.aggregates import (
+    Row,
+    group_labels,
+    heatmap,
+    month_keys,
+    monthly_series,
+    number,
+    ranked_union,
+    stacked_counts,
+)
 from road_safety.data.db import fetch_one
 from road_safety.data.models import VEHICLES
 
-METRICS = {
+METRICS: dict[Metric, tuple[str, str, str]] = {
     "accidents": ("count(*)", "Acidentes", "Número de ocorrências registradas."),
     "accidents_with_severe": (
         "CASE WHEN count(gravemente_feridos) = 0 THEN NULL "
         "ELSE count(*) FILTER (WHERE gravemente_feridos > 0) END",
-        "Acidentes com vítimas graves",
+        "Acidentes com feridos graves",
         "Ocorrências com pelo menos uma pessoa gravemente ferida; não é o número de vítimas.",
     ),
     "severe_injuries": (
         "sum(gravemente_feridos)",
-        "Vítimas graves",
+        "Feridos graves",
         "Soma das pessoas gravemente feridas.",
     ),
     "deaths": ("sum(mortos)", "Mortes", "Soma dos óbitos registrados nas ocorrências."),
@@ -34,6 +54,14 @@ METRICS = {
         "sum(levemente_feridos + moderadamente_feridos + gravemente_feridos)",
         "Pessoas feridas",
         "Soma de feridos leves, moderados e graves, sem incluir óbitos.",
+    ),
+    "known_victims": (
+        "sum(CASE WHEN coalesce(levemente_feridos, moderadamente_feridos, "
+        "gravemente_feridos, mortos) IS NOT NULL THEN coalesce(levemente_feridos, 0) "
+        "+ coalesce(moderadamente_feridos, 0) + coalesce(gravemente_feridos, 0) "
+        "+ coalesce(mortos, 0) END)",
+        "Vítimas conhecidas",
+        "Soma das contagens conhecidas de feridos leves, moderados e graves e de óbitos.",
     ),
 }
 DIMENSIONS: dict[str, tuple[str, str]] = {
@@ -303,7 +331,7 @@ class DataService:
             )
         if spec.cohort:
             if spec.cohort.dimension == "vehicle_type" and not (
-                spec.group_by == "vehicle_type" and spec.operation not in ("overview", "detail")
+                spec.group_by == "vehicle_type" and spec.operation != "overview"
             ):
                 if any(key not in VEHICLES for key in spec.cohort.keys):
                     raise ValueError("Tipo de veículo desconhecido na coorte.")
@@ -314,10 +342,8 @@ class DataService:
                 parameters.extend(spec.cohort.keys)
         return " AND ".join(clauses), parameters
 
-    def query(
-        self, spec: QuerySpec, snapshot_id: str | None = None, *, sort_by: str | None = None
-    ) -> Dataset:
-        """Execute an allowlisted aggregate or paginated detail query with provenance."""
+    def query(self, spec: QuerySpec, snapshot_id: str | None = None) -> Dataset:
+        """Execute an allowlisted aggregate query with provenance."""
         # Revalidation also protects direct Python callers using model_construct().
         spec = QuerySpec.model_validate(spec.model_dump())
         identifier, directory = self._snapshot(snapshot_id)
@@ -333,7 +359,7 @@ class DataService:
         if spec.operation == "timeseries":
             # Temporal series should contain the entire bounded requested interval;
             # the ranking-oriented default of five must not truncate six years.
-            spec = spec.model_copy(update={"limit": 100, "offset": 0})
+            spec = spec.model_copy(update={"limit": 100})
         start_date, end_date = filters.start_date, filters.end_date
         if start_date is None or end_date is None:
             raise ValueError("O período da consulta é obrigatório.")
@@ -346,10 +372,7 @@ class DataService:
             raise ValueError("Série temporal requer mês, ano, dia da semana ou hora.")
         # A vehicle breakdown counts involvements: an accident can involve more
         # than one vehicle category. Its buckets are never additive accident totals.
-        vehicle_breakdown = spec.group_by == "vehicle_type" and spec.operation not in (
-            "overview",
-            "detail",
-        )
+        vehicle_breakdown = spec.group_by == "vehicle_type" and spec.operation != "overview"
         vehicle_values = ", ".join(f"('{vehicle}', {vehicle})" for vehicle in VEHICLES)
         source = "analytics.acidentes"
         if vehicle_breakdown:
@@ -359,14 +382,19 @@ class DataService:
         where, parameters = self._where(spec)
         if vehicle_breakdown:
             where += " AND vehicle_count > 0"
+        total_scope = where
+        scope_parameters = parameters.copy()
+        metrics = [spec.metric, *spec.metrics]
         aggregate, title, definition = METRICS[spec.metric]
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
         warnings = self._quality_warnings(manifest)
         comparison_partial = False
+        monthly_gaps = False
         with self._connect(directory) as connection:
             spatial_condition = (
                 SPATIAL_VALID.get(spec.group_by)
-                if spec.operation in ("ranking", "distribution", "comparison")
+                if spec.operation
+                in ("ranking", "distribution", "comparison", "multi_metric", "cross_tab")
                 else None
             )
             spatial_excluded = 0
@@ -384,6 +412,20 @@ class DataService:
                         f"{spatial_excluded} ocorrências sem localização válida para esta dimensão "
                         "foram excluídas do resultado espacial; permanecem nos totais globais."
                     )
+            missing_hours = 0
+            if spec.operation == "cross_tab" and spec.cross_by == "hour":
+                missing_hours = fetch_one(
+                    connection.execute(
+                        f"SELECT count(*) FROM {source} WHERE {where} "
+                        "AND (occurred_at IS NULL OR hour(occurred_at) NOT BETWEEN 0 AND 23)",
+                        parameters,
+                    )
+                )[0]
+                where += " AND hour(occurred_at) BETWEEN 0 AND 23"
+                if missing_hours:
+                    warnings.append(
+                        f"{missing_hours} ocorrências sem horário válido para o mapa de calor."
+                    )
             matched, resources = fetch_one(
                 connection.execute(
                     f"SELECT count(DISTINCT accident_id), count(DISTINCT _resource_id) "
@@ -391,58 +433,22 @@ class DataService:
                     parameters,
                 )
             )
-            if spec.operation == "detail":
-                allowed_sort = {
-                    "key",
-                    "data",
-                    "horario",
-                    "trecho",
-                    "km",
-                    "concessionaria",
-                    "tipo_de_acidente",
-                    "sentido",
-                    "gravemente_feridos",
-                    "mortos",
-                    "resource_id",
-                    "source_row",
-                }
-                if sort_by is not None and sort_by not in allowed_sort:
-                    raise ValueError("Coluna de ordenação desconhecida.")
-                ordering = sort_by or "data"
-                select = (
-                    "accident_id AS key, occurred_on AS data, occurred_at::VARCHAR AS horario, "
-                    "road_uf AS trecho, kilometer AS km, concession AS concessionaria, "
-                    "accident_type AS tipo_de_acidente, direction AS sentido, "
-                    "gravemente_feridos, mortos, _resource_id AS resource_id, "
-                    "_source_row AS source_row"
+            if spec.operation == "multi_metric":
+                rows, columns, row_count = self._multi_metric(
+                    connection, spec, metrics, source, where, parameters
                 )
-                cursor = connection.execute(
-                    f"SELECT DISTINCT {select} FROM {source} WHERE {where} "
-                    f"ORDER BY {ordering} {'ASC' if spec.sort == 'ascending' else 'DESC'} "
-                    "NULLS LAST, key LIMIT ? OFFSET ?",
-                    [*parameters, spec.limit, spec.offset],
+            elif spec.operation == "cross_tab":
+                rows, columns = self._cross_tab(
+                    connection, spec, source, where, parameters, start_date, end_date
                 )
-                names = [description[0] for description in cursor.description]
-                rows = [
-                    dict(zip(names, (_scalar(value) for value in row), strict=True))
-                    for row in cursor.fetchall()
-                ]
-                columns = [
-                    Column(
-                        key=name,
-                        label=name.replace("_", " ").capitalize(),
-                        data_type="number"
-                        if name in ("km", "gravemente_feridos", "mortos", "source_row")
-                        else "date"
-                        if name == "data"
-                        else "string",
-                        format="number"
-                        if name in ("km", "gravemente_feridos", "mortos", "source_row")
-                        else "text",
+                row_count = len(rows)
+                monthly_gaps = spec.cross_by == "month" and any(
+                    row["value"] is None for row in rows
+                )
+                if monthly_gaps:
+                    warnings.append(
+                        "Meses sem observações ou valores conhecidos aparecem como lacunas."
                     )
-                    for name in names
-                ]
-                row_count = matched
             elif spec.operation == "overview":
                 value = fetch_one(
                     connection.execute(
@@ -546,8 +552,8 @@ class DataService:
                     connection.execute(f"SELECT count(*) FROM ({grouped})", parameters)
                 )[0]
                 result = connection.execute(
-                    f"{grouped} ORDER BY {order} LIMIT ? OFFSET ?",
-                    [*parameters, spec.limit, spec.offset],
+                    f"{grouped} ORDER BY {order} LIMIT ?",
+                    [*parameters, spec.limit],
                 ).fetchall()
                 rows = [
                     {"key": str(row[0]), "label": str(row[1]), "value": _scalar(row[2])}
@@ -593,18 +599,28 @@ class DataService:
                 "ORDER BY _resource_id, concession",
                 coverage_parameters,
             ).fetchall()
-            # Comparison has a second set of parameters solely inside its CTE.
-            _, current_parameters = self._where(spec)
-            missing_counts = fetch_one(
+            # Denominators include spatially unclassified accidents and only use the current period.
+            # Vehicle buckets overlap, so no additive denominator is reported for that breakdown.
+            totals_sql = ", ".join(METRICS[metric][0] for metric in metrics)
+            if vehicle_breakdown:
+                totals_sql = ", ".join("NULL" for _ in metrics)
+            metadata = fetch_one(
                 connection.execute(
-                    f"SELECT count(*) FILTER (WHERE gravemente_feridos IS NULL), "
+                    f"SELECT {totals_sql}, "
+                    "count(*) FILTER (WHERE gravemente_feridos IS NULL), "
                     "count(*) FILTER (WHERE mortos IS NULL), "
                     "count(*) FILTER (WHERE levemente_feridos IS NULL "
-                    "OR moderadamente_feridos IS NULL OR gravemente_feridos IS NULL) "
-                    f"FROM {source} WHERE {where}",
-                    current_parameters,
+                    "OR moderadamente_feridos IS NULL OR gravemente_feridos IS NULL), "
+                    "count(*) FILTER (WHERE levemente_feridos IS NULL OR moderadamente_feridos "
+                    "IS NULL OR gravemente_feridos IS NULL OR mortos IS NULL) "
+                    f"FROM {source} WHERE {total_scope}",
+                    scope_parameters,
                 )
             )
+            totals = [number(_scalar(value)) for value in metadata[: len(metrics)]]
+            missing_severe, missing_deaths, missing_injuries, missing_victims = metadata[
+                len(metrics) :
+            ]
             months = connection.execute(
                 "SELECT _resource_id, month FROM analytics.coverage "
                 "WHERE month >= date_trunc('month', ?::DATE) AND month < ?",
@@ -625,7 +641,11 @@ class DataService:
             and (not filters.concessions or source["concession"] in filters.concessions)
         ]
         expected_ids.update(str(source["resource_id"]) for source in missing_sources)
-        partial = bool(missing_sources) or comparison_partial or bool(spatial_excluded)
+        partial = (
+            bool(missing_sources or spatial_excluded or missing_hours)
+            or comparison_partial
+            or monthly_gaps
+        )
         for descriptor in missing_sources:
             warnings.append(
                 f"{descriptor['concession']}: recurso ativo sem registros com data válida; "
@@ -661,24 +681,6 @@ class DataService:
                 "Datas sem registros podem refletir ausência de reporte; "
                 "não são automaticamente zero acidentes."
             )
-        if (
-            spec.metric in ("severe_injuries", "accidents_with_severe", "injuries")
-            and missing_counts[0]
-        ):
-            partial = True
-            warnings.append(
-                f"{missing_counts[0]} ocorrências sem contagem de vítimas graves; "
-                "o valor conhecido é um mínimo confirmado e pode subestimar a gravidade."
-            )
-        if spec.metric == "deaths" and missing_counts[1]:
-            partial = True
-            warnings.append("Há ocorrências sem contagem de óbitos; a soma pode estar incompleta.")
-        if spec.metric == "injuries" and missing_counts[2]:
-            partial = True
-            warnings.append(
-                "A soma de feridos considera apenas ocorrências com contagens leves, "
-                "moderadas e graves conhecidas; valores ausentes não são zero."
-            )
         if vehicle_breakdown:
             warnings.append(
                 "Categorias veiculares podem compartilhar a mesma ocorrência; "
@@ -688,12 +690,9 @@ class DataService:
             by_key = {str(row["key"]): row for row in rows}
             last_day = end_date - timedelta(days=1)
             if spec.group_by == "month":
-                first_index = start_date.year * 12 + start_date.month - 1
-                row_count = (last_day.year * 12 + last_day.month - 1) - first_index + 1
-                keys = [
-                    f"{(first_index + i) // 12:04}-{(first_index + i) % 12 + 1:02}"
-                    for i in range(min(row_count, 100))
-                ]
+                keys = month_keys(start_date, end_date)
+                row_count = len(keys)
+                keys = keys[:100]
             else:
                 row_count = last_day.year - start_date.year + 1
                 keys = [str(start_date.year + i) for i in range(min(row_count, 100))]
@@ -704,21 +703,33 @@ class DataService:
                     "sem preencher ausência de observações com zero."
                 )
         if row_count > len(rows):
-            warnings.append(
-                f"Exibidos {len(rows)} de {row_count} resultados; há paginação ou limite aplicado."
+            warnings.append(f"Exibidos {len(rows)} de {row_count} grupos do recorte.")
+        metric_evidence = []
+        for metric, total in zip(metrics, totals, strict=True):
+            field = metric if spec.operation == "multi_metric" else "value"
+            metric_warnings = self._metric_warnings(
+                metric, missing_severe, missing_deaths, missing_injuries, missing_victims
             )
-        if spec.operation != "detail":
-            row_count = len(rows)
-        coverage_status: Literal["observed", "partial", "none"] = (
-            "none" if not matched else "partial" if partial else "observed"
-        )
-        if spec.operation != "detail" and not any(
-            isinstance(row.get("value"), (int, float)) for row in rows
-        ):
-            coverage_status = "none"
-            warnings.append(
-                "A métrica solicitada não tem valores conhecidos suficientes neste recorte."
+            coverage_status: Literal["observed", "partial", "none"]
+            if not matched or not any(number(row.get(field)) is not None for row in rows):
+                coverage_status = "none"
+                metric_warnings.append(
+                    "A métrica solicitada não tem valores conhecidos neste recorte."
+                )
+            elif partial or metric_warnings:
+                coverage_status = "partial"
+            else:
+                coverage_status = "observed"
+            metric_evidence.append(
+                MetricEvidence(
+                    metric=metric,
+                    definition=METRICS[metric][2],
+                    total=total,
+                    coverage=coverage_status,
+                    warnings=metric_warnings,
+                )
             )
+        primary = metric_evidence[0]
         evidence = Evidence(
             snapshot_id=identifier,
             source="DADOS SINTÉTICOS DE DEMONSTRAÇÃO"
@@ -731,8 +742,8 @@ class DataService:
             matched_rows=matched,
             resources_with_records=resources,
             resources_total=len(expected_ids),
-            coverage=coverage_status,
-            warnings=warnings,
+            coverage=primary.coverage,
+            warnings=[*warnings, *primary.warnings],
         )
         digest = hashlib.sha256((identifier + spec.model_dump_json()).encode()).hexdigest()[:20]
         return Dataset(
@@ -741,10 +752,125 @@ class DataService:
             title=title,
             columns=columns,
             rows=rows,
-            row_count=row_count,
+            row_count=len(rows),
             query=spec,
             evidence=evidence,
+            metric_evidence=metric_evidence,
         )
+
+    @staticmethod
+    def _metric_warnings(
+        metric: Metric,
+        missing_severe: int,
+        missing_deaths: int,
+        missing_injuries: int,
+        missing_victims: int,
+    ) -> list[str]:
+        warnings = []
+        if metric in ("severe_injuries", "accidents_with_severe", "injuries") and missing_severe:
+            warnings.append(
+                f"{missing_severe} ocorrências sem contagem de vítimas graves; "
+                "o valor conhecido é um mínimo confirmado e pode subestimar a gravidade."
+            )
+        if metric == "deaths" and missing_deaths:
+            warnings.append("Há ocorrências sem contagem de óbitos; a soma pode estar incompleta.")
+        if metric == "injuries" and missing_injuries:
+            warnings.append(
+                "A soma de feridos considera apenas ocorrências com contagens leves, "
+                "moderadas e graves conhecidas; valores ausentes não são zero."
+            )
+        if metric == "known_victims" and missing_victims:
+            warnings.append(
+                "Há ocorrências com contagens de feridos ou óbitos ausentes; "
+                "o tamanho representa apenas as vítimas conhecidas."
+            )
+        return warnings
+
+    def _multi_metric(
+        self,
+        connection: duckdb.DuckDBPyConnection,
+        spec: QuerySpec,
+        metrics: list[Metric],
+        source: str,
+        where: str,
+        parameters: list[object],
+    ) -> tuple[list[Row], list[Column], int]:
+        """Aggregate each metric for the same groups, then optionally select independent leaders."""
+        key, label = DIMENSIONS[spec.group_by]
+        aggregates = ", ".join(f"{METRICS[metric][0]} AS {metric}" for metric in metrics)
+        direction = "ASC" if spec.sort == "ascending" else "DESC"
+        order = f"{spec.metric} {direction} NULLS LAST, key" if spec.rank_each else "key"
+        result = connection.execute(
+            f"SELECT {key} AS key, {label} AS label, {aggregates} "
+            f"FROM {source} WHERE {where} GROUP BY ALL ORDER BY {order}",
+            parameters,
+        ).fetchall()
+        fields = ["key", "label", *metrics]
+        rows = [dict(zip(fields, (_scalar(value) for value in row), strict=True)) for row in result]
+        if not spec.rank_each:
+            groups = group_labels(spec, rows)
+            by_key = {str(row["key"]): row for row in rows}
+            for group, group_label in groups.items():
+                by_key.setdefault(
+                    group, {"key": group, "label": group_label, **dict.fromkeys(metrics)}
+                )
+            rows = [by_key[group] for group in groups]
+        row_count = len(rows)
+        if spec.rank_each:
+            rows = ranked_union(rows, metrics, spec)
+        columns = [
+            *self._aggregate_columns()[:2],
+            *[
+                Column(key=metric, label=METRICS[metric][1], data_type="number", format="number")
+                for metric in metrics
+            ],
+        ]
+        return rows, columns, row_count
+
+    def _cross_tab(
+        self,
+        connection: duckdb.DuckDBPyConnection,
+        spec: QuerySpec,
+        source: str,
+        where: str,
+        parameters: list[object],
+        start_date: date,
+        end_date: date,
+    ) -> tuple[list[Row], list[Column]]:
+        """Read one cell per observed pair before filling each chart's domain."""
+        if spec.cross_by is None:
+            raise ValueError("A consulta cruzada exige uma segunda dimensão.")
+        key, label = DIMENSIONS[spec.group_by]
+        series_key = DIMENSIONS[spec.cross_by][0]
+        if spec.cross_by == "accident_type":
+            series_key = "accident_type"
+        aggregate = METRICS[spec.metric][0]
+        result = connection.execute(
+            f"SELECT {key} AS key, {label} AS label, {series_key} AS series_key, {aggregate} "
+            f"FROM {source} WHERE {where} GROUP BY ALL",
+            parameters,
+        ).fetchall()
+        rows: list[Row] = [
+            {
+                "key": str(row[0]),
+                "label": str(row[1]),
+                "series_key": _scalar(row[2]),
+                "value": _scalar(row[3]),
+            }
+            for row in result
+        ]
+        if spec.cross_by == "hour":
+            rows = heatmap(rows)
+        elif spec.cross_by == "accident_type":
+            rows = stacked_counts(rows, spec.limit)
+        else:
+            rows = monthly_series(rows, spec, start_date, end_date)
+        columns = [
+            *self._aggregate_columns(),
+            Column(key="series_key", label="Identificador da série"),
+            Column(key="series_label", label="Série"),
+        ]
+        return rows, columns
 
     @staticmethod
     def _aggregate_columns() -> list[Column]:

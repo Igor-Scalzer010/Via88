@@ -1,7 +1,9 @@
 """Deterministic evidence handling around an explicit, persisted analytical graph."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
+from itertools import batched
 from typing import Literal, TypedDict
 from uuid import uuid4
 
@@ -10,6 +12,7 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from road_safety.agents.narrator import Narrator, brief_answer, build_narration, resolve_narration
 from road_safety.agents.planner import AnalysisPlan, PlannedView, Planner
 from road_safety.contracts import (
     AnalysisResponse,
@@ -21,13 +24,14 @@ from road_safety.contracts import (
     Filters,
     MapWidget,
     MetricWidget,
+    MultiChartWidget,
     RemoveAction,
-    Scalar,
     Session,
     StageEvent,
-    TableWidget,
     UpsertAction,
+    ViewType,
     Widget,
+    check_view_query,
 )
 from road_safety.data.service import DataService
 from road_safety.storage import AnalysisContext, is_vehicle_breakdown, validate_dashboard
@@ -37,6 +41,7 @@ from road_safety.tools.accidents import build_query_tool
 class GraphState(TypedDict):
     request: dict[str, object]
     run_id: str
+    deadline: float | None
     session: dict[str, object]
     prior_context: AnalysisContext
     next_context: AnalysisContext
@@ -48,15 +53,7 @@ class GraphState(TypedDict):
 
 
 type DashboardGraph = CompiledStateGraph[GraphState, None, GraphState, GraphState]
-ViewType = Literal[
-    "metric",
-    "bar_chart",
-    "line_chart",
-    "area_chart",
-    "donut_chart",
-    "table",
-    "map_choropleth",
-]
+LOGGER = logging.getLogger(__name__)
 DIMENSION_LABELS = {
     "road": "rodovia",
     "road_uf": "rodovia / UF",
@@ -78,116 +75,132 @@ def emit(state: GraphState, stage: str, label: str) -> None:
     get_stream_writer()(StageEvent(run_id=state["run_id"], stage=stage, label=label).model_dump())
 
 
-def display_value(value: Scalar) -> str:
-    return "não informado" if value is None else str(value)
+def has_values(dataset: Dataset) -> bool:
+    query = dataset.query
+    fields = (query.metric, *query.metrics) if query.operation == "multi_metric" else ("value",)
+    return any(type(row.get(field)) in (int, float) for row in dataset.rows for field in fields)
+
+
+def default_views(dataset: Dataset) -> list[ViewType]:
+    query = dataset.query
+    if query.operation == "cross_tab":
+        if query.cross_by == "hour":
+            return ["heatmap"]
+        if query.cross_by == "accident_type":
+            return ["stacked_bar_chart"]
+        return ["multi_line_chart"]
+    if query.operation == "multi_metric":
+        if "known_victims" in query.metrics:
+            return ["scatter_chart"]
+        return ["grouped_bar_chart"]
+    match query.operation:
+        case "overview":
+            return ["metric"]
+        case "timeseries":
+            return ["line_chart"]
+        case "distribution":
+            return ["bar_chart" if is_vehicle_breakdown(dataset) else "donut_chart"]
+        case _:
+            return ["bar_chart"] if is_vehicle_breakdown(dataset) else ["metric", "bar_chart"]
+
+
+def widget_title(view: ViewType, dataset: Dataset) -> str:
+    query = dataset.query
+    dimension = DIMENSION_LABELS[query.group_by]
+    if view in ("grouped_bar_chart", "scatter_chart"):
+        labels = {column.key: column.label for column in dataset.columns}
+        measures = [
+            labels.get(metric, metric)
+            for metric in (query.metric, *query.metrics)
+            if metric != "known_victims"
+        ]
+        title = " e ".join(measures)
+        return f"{title} por {dimension}"
+    if view == "heatmap":
+        return "Acidentes por dia da semana e hora"
+    if view == "stacked_bar_chart":
+        return f"Acidentes por tipo e {dimension}"
+    if view == "multi_line_chart":
+        return f"Evolução mensal de {dataset.title.lower()} por {dimension}"
+    if query.operation == "overview":
+        return dataset.title
+    return f"{dataset.title} por {dimension}"
 
 
 def make_widgets(datasets: list[Dataset], views: list[PlannedView] | None = None) -> list[Widget]:
-    """Translate a closed visual vocabulary into renderer-owned widget configs."""
+    """Translate planned visuals and split time series into readable panels."""
     if not views:
-        views = []
-        for index, dataset in enumerate(datasets):
-            operation = dataset.query.operation
-            kinds: list[ViewType] = (
-                ["metric"]
-                if operation == "overview"
-                else ["line_chart", "table"]
-                if operation == "timeseries"
-                else ["table"]
-                if operation == "detail"
-                else ["donut_chart", "table"]
-                if operation == "distribution"
-                else ["metric", "bar_chart", "table"]
-            )
-            views.extend(PlannedView(query_index=index, type=kind) for kind in kinds)
+        views = [
+            PlannedView(query_index=index, type=kind)
+            for index, dataset in enumerate(datasets)
+            for kind in default_views(dataset)
+        ]
     widgets: list[Widget] = []
     for view in views:
         if view.query_index >= len(datasets):
             raise ValueError("Visualização referencia uma consulta inexistente.")
         dataset = datasets[view.query_index]
-        widget_type: ViewType = view.type
+        query = dataset.query
+        widget_type = view.type
+        check_view_query(widget_type, query)
+        if not has_values(dataset):
+            continue
+        if widget_type == "scatter_chart" and not any(
+            type(row.get(query.metric)) in (int, float)
+            and type(row.get(query.metrics[0])) in (int, float)
+            for row in dataset.rows
+        ):
+            continue
         if widget_type == "donut_chart" and is_vehicle_breakdown(dataset):
             widget_type = "bar_chart"
-        title = dataset.title
-        if dataset.query.operation != "overview":
-            title += f" por {DIMENSION_LABELS[dataset.query.group_by]}"
+        title = widget_title(widget_type, dataset)
+        description = (
+            f"{dataset.evidence.definition} Período "
+            f"[{dataset.evidence.start_date}, {dataset.evidence.end_date})."
+        )
+        if is_vehicle_breakdown(dataset):
+            description += (
+                " Categorias de veículos podem compartilhar a mesma ocorrência; "
+                "não representam partes de um total."
+            )
         common = {
             "id": f"w_{uuid4().hex}",
             "title": title,
             "dataset_id": dataset.id,
-            "description": (
-                f"{dataset.evidence.definition} Período "
-                f"[{dataset.evidence.start_date}, {dataset.evidence.end_date})."
-            ),
+            "description": description,
         }
-        if is_vehicle_breakdown(dataset):
-            common["description"] += (
-                " Categorias de veículos podem compartilhar a mesma ocorrência; "
-                "não representam partes de um total."
-            )
-        if widget_type == "metric":
-            if is_vehicle_breakdown(dataset):
-                raise ValueError(
-                    "Categorias de veículos se sobrepõem; não podem ser somadas em um card."
-                )
-            widget: Widget = MetricWidget(type="metric", **common)
-            if dataset.query.operation != "overview":
-                widget.title = f"{dataset.title} — soma dos {len(dataset.rows)} grupos exibidos"
-        elif widget_type == "table":
-            widget = TableWidget(
-                type="table", columns=[column.key for column in dataset.columns], **common
-            )
-        elif widget_type == "map_choropleth":
-            widget = MapWidget(type="map_choropleth", **common)
-        else:
-            widget = ChartWidget(type=widget_type, **common)
-        widgets.append(widget)
+        match widget_type:
+            case "metric":
+                if is_vehicle_breakdown(dataset):
+                    raise ValueError(
+                        "Categorias de veículos se sobrepõem; não podem ser somadas em um card."
+                    )
+                if query.operation != "overview":
+                    common["title"] = (
+                        f"{dataset.title} — soma dos {len(dataset.rows)} grupos exibidos"
+                    )
+                widgets.append(MetricWidget(type="metric", **common))
+            case "map_choropleth":
+                widgets.append(MapWidget(type="map_choropleth", **common))
+            case "multi_line_chart":
+                keys = list(dict.fromkeys(str(row["key"]) for row in dataset.rows))
+                groups = list(batched(keys, 8))
+                for index, group in enumerate(groups, start=1):
+                    widgets.append(
+                        MultiChartWidget(
+                            type=widget_type,
+                            series_keys=list(group),
+                            id=f"w_{uuid4().hex}",
+                            title=title if len(groups) == 1 else f"{title} ({index}/{len(groups)})",
+                            dataset_id=dataset.id,
+                            description=description,
+                        )
+                    )
+            case "heatmap" | "grouped_bar_chart" | "stacked_bar_chart" | "scatter_chart":
+                widgets.append(MultiChartWidget(type=widget_type, **common))
+            case _:
+                widgets.append(ChartWidget(type=widget_type, **common))
     return widgets
-
-
-def evidence_answer(datasets: list[Dataset]) -> str:
-    """Only interpolate facts produced by validated database operations."""
-    sections: list[str] = []
-    for dataset in datasets:
-        evidence = dataset.evidence
-        sections.append(
-            f"**{dataset.title}** — período de {evidence.start_date} "
-            f"até {evidence.end_date} (fim exclusivo)."
-        )
-        if dataset.query.operation != "detail":
-            rows = dataset.rows[:5]
-            facts = [
-                f"{row.get('label', row.get('key', 'Total'))}: "
-                f"{display_value(row.get('value'))}"
-                + (
-                    f" (período anterior: {display_value(row.get('previous_value'))}; "
-                    f"variação: {display_value(row.get('delta_pct'))}"
-                    f"{'%' if row.get('delta_pct') is not None else ' (base zero ou ausente)'})"
-                    if "previous_value" in row
-                    else ""
-                )
-                for row in rows
-            ]
-            if facts:
-                sections.append("; ".join(facts) + ".")
-            if len(dataset.rows) > 5:
-                sections.append(
-                    f"A visualização contém {len(dataset.rows)} grupos; "
-                    "os cinco primeiros estão resumidos acima."
-                )
-        sections.append(evidence.definition)
-        sections.append(
-            f"Base consultada: {evidence.matched_rows} registros; "
-            f"{evidence.resources_with_records} de {evidence.resources_total} "
-            "recursos com registros no recorte."
-        )
-        sections.extend(f"Observação: {warning}" for warning in evidence.warnings)
-        if evidence.coverage == "partial":
-            sections.append(
-                "A cobertura é parcial; os resultados descrevem os registros disponíveis "
-                "e podem não representar todo o período."
-            )
-    return "\n\n".join(sections)
 
 
 def replacement_actions(
@@ -202,7 +215,10 @@ def replacement_actions(
 
 
 def build_graph(
-    planner: Planner, service: DataService, checkpointer: BaseCheckpointSaver[str]
+    planner: Planner,
+    service: DataService,
+    checkpointer: BaseCheckpointSaver[str],
+    narrator: Narrator | None = None,
 ) -> DashboardGraph:
     """Compile the persisted workflow; only validated plans can reach data tools."""
 
@@ -226,53 +242,41 @@ def build_graph(
     def validate_plan(state: GraphState) -> dict[str, object]:
         emit(state, "validate", "Validando o plano de análise")
         plan = AnalysisPlan.model_validate(state["plan"])
-        if plan.status == "query" and not plan.queries:
-            raise ValueError("O plano não contém consultas.")
-        if plan.use_previous_cohort:
-            prior: dict[str, object] = dict(state["prior_context"])
-            if plan.reference_analysis_id:
-                reference = next(
-                    (
-                        item
-                        for item in state["prior_context"].get("analyses", [])
-                        if item.get("analysis_id") == plan.reference_analysis_id
-                    ),
-                    None,
-                )
-                prior = reference or {}
-            if not prior.get("cohort"):
-                plan = AnalysisPlan(
-                    status="clarification",
-                    clarification=(
-                        "A quais trechos você se refere? "
-                        "Faça primeiro um ranking ou selecione um grupo."
-                    ),
-                )
-            else:
-                cohort = Cohort.model_validate(prior["cohort"])
-                previous_filters = Filters.model_validate(prior.get("filters", {}))
-                for query in plan.queries:
-                    query.cohort = cohort
-                    merged = previous_filters.model_dump(mode="json")
-                    defaults = Filters().model_dump(mode="json")
-                    merged.update(
-                        {
-                            key: value
-                            for key, value in query.filters.model_dump(mode="json").items()
-                            if value != defaults[key]
-                        }
-                    )
-                    if plan.inherit_previous_period:
-                        merged["start_date"] = previous_filters.start_date
-                        merged["end_date"] = previous_filters.end_date
-                    query.filters = Filters.model_validate(merged)
-        # Explicit removals override both inherited restrictions and copied model values.
+        prior: dict[str, object] = dict(state["prior_context"])
+        if plan.reference_analysis_id:
+            prior = next(
+                (
+                    item
+                    for item in state["prior_context"].get("analyses", [])
+                    if item.get("analysis_id") == plan.reference_analysis_id
+                ),
+                {},
+            )
+        if (plan.reference_analysis_id and not prior) or (
+            plan.use_previous_cohort and not prior.get("cohort")
+        ):
+            plan = AnalysisPlan(
+                status="clarification",
+                clarification="Qual análise ou grupo anterior você quer retomar?",
+            )
+        base = Filters.model_validate(state["filters"])
+        continuation = plan.use_previous_cohort or plan.reference_analysis_id is not None
+        previous = Filters.model_validate(prior.get("filters", {}))
         defaults = Filters().model_dump(mode="json")
         for query in plan.queries:
-            cleared = query.filters.model_dump(mode="json")
+            chosen = query.filters.model_dump(mode="json")
+            merged = (previous if continuation else base).model_dump(mode="json")
+            merged.update(
+                {field: value for field, value in chosen.items() if value != defaults[field]}
+            )
+            if continuation and plan.inherit_previous_period:
+                merged["start_date"] = previous.start_date
+                merged["end_date"] = previous.end_date
             for field in plan.clear_filters:
-                cleared[field] = defaults[field]
-            query.filters = Filters.model_validate(cleared)
+                merged[field] = defaults[field]
+            query.filters = Filters.model_validate(merged)
+            if plan.use_previous_cohort:
+                query.cohort = Cohort.model_validate(prior["cohort"])
         return {"plan": plan.model_dump(mode="json")}
 
     async def execute(state: GraphState) -> dict[str, object]:
@@ -289,7 +293,7 @@ def build_graph(
             datasets.append(dataset.model_dump(mode="json"))
         return {"datasets": datasets}
 
-    def finish(state: GraphState) -> dict[str, object]:
+    def prepare(state: GraphState) -> dict[str, object]:
         emit(state, "analyze", "Conferindo evidências e preparando visualizações")
         request = ChatRequest.model_validate(state["request"])
         plan = AnalysisPlan.model_validate(state["plan"])
@@ -313,46 +317,60 @@ def build_graph(
                 plan.clarification
                 or "Não há evidências suficientes para responder a essa pergunta com esta base."
             )
-        elif not datasets or any(
-            dataset.evidence.coverage == "none"
-            or dataset.evidence.matched_rows == 0
-            or (
-                dataset.query.operation != "detail"
-                and not any(isinstance(row.get("value"), (int, float)) for row in dataset.rows)
-            )
-            for dataset in datasets
-        ):
+        elif not any(has_values(dataset) for dataset in datasets):
             status = "insufficient_data"
-            answer = (
-                "Não há dados suficientes para a métrica e o recorte solicitados. "
-                "Ausência de registros ou contagens desconhecidas não comprova "
-                "ausência de acidentes. Ajuste o período ou os filtros."
-            )
+            answer = brief_answer(datasets)
         else:
-            emit(state, "visualize", "Preparando gráficos e tabelas")
+            emit(state, "visualize", "Preparando gráficos")
             widgets = make_widgets(query_datasets, plan.views)
-            pinned = set(session.dashboard.pinned_widget_ids)
-            dashboard = session.dashboard.model_copy(
-                update={
-                    "widgets": [
-                        widget for widget in session.dashboard.widgets if widget.id in pinned
-                    ]
-                    + widgets
-                }
-            )
-            dashboard.layouts = {}
-            validate_dashboard(dashboard, session.datasets + datasets)
-            actions = replacement_actions(session, widgets)
-            answer = evidence_answer(datasets)
-            primary = datasets[0]
-            cohort = (
-                Cohort(
-                    dimension=primary.query.group_by,
-                    keys=[str(row["key"]) for row in primary.rows if row.get("key") is not None],
+            if plan.append_chart and len(widgets) != 1:
+                response = AnalysisResponse(
+                    session_id=request.session_id,
+                    request_id=request.request_id,
+                    run_id=state["run_id"],
+                    analysis_id=f"analysis_{uuid4().hex}",
+                    snapshot_id=catalog.snapshot_id,
+                    status="clarification" if widgets else "insufficient_data",
+                    answer="Selecione até oito estados ou rodovias para adicionar um único gráfico."
+                    if widgets
+                    else "O recorte não tem valores suficientes para adicionar esse gráfico.",
+                    datasets=datasets,
+                    evidence=[dataset.evidence for dataset in datasets],
                 )
-                if primary.query.operation in ("ranking", "distribution") and primary.rows
-                else primary.query.cohort
+                return {"response": response.model_dump(mode="json"), "next_context": context}
+            if plan.append_chart:
+                actions = [UpsertAction(action="add", widget=widgets[0])]
+                dashboard = session.dashboard.model_copy(
+                    update={"widgets": [*session.dashboard.widgets, *widgets]}
+                )
+                answer = "Adicionei o gráfico ao painel."
+            else:
+                actions = replacement_actions(session, widgets) if widgets else []
+                pinned = set(session.dashboard.pinned_widget_ids)
+                dashboard = session.dashboard.model_copy(
+                    update={
+                        "widgets": [
+                            widget for widget in session.dashboard.widgets if widget.id in pinned
+                        ]
+                        + widgets,
+                        "layouts": {},
+                    }
+                )
+                answer = brief_answer(datasets)
+            validate_dashboard(dashboard, session.datasets + datasets)
+            # The client uses the primary result's effective filters after a successful run.
+            datasets.sort(key=has_values, reverse=True)
+            primary = datasets[0]
+            keys = list(
+                dict.fromkeys(str(row["key"]) for row in primary.rows if row.get("key") is not None)
             )
+            cohort = primary.query.cohort
+            if 1 <= len(keys) <= 100 and primary.query.operation in (
+                "ranking",
+                "distribution",
+                "multi_metric",
+            ):
+                cohort = Cohort(dimension=primary.query.group_by, keys=keys)
             context.update(
                 {
                     "snapshot_id": primary.snapshot_id,
@@ -394,22 +412,47 @@ def build_graph(
             )[-12:]
         return {"response": response.model_dump(mode="json"), "next_context": context}
 
+    async def narrate(state: GraphState) -> dict[str, object]:
+        response = AnalysisResponse.model_validate(state["response"])
+        plan = AnalysisPlan.model_validate(state["plan"])
+        if narrator and response.status == "complete" and not plan.append_chart:
+            deadline = state["deadline"]
+            # Leave a little time to finalize the graph and deliver the validated charts.
+            timeout = (
+                10.0
+                if deadline is None
+                else min(10.0, deadline - asyncio.get_running_loop().time() - 0.2)
+            )
+            if timeout > 0:
+                emit(state, "narrate", "Sintetizando os resultados")
+                try:
+                    request = ChatRequest.model_validate(state["request"])
+                    analysis = build_narration(request.message, response.datasets)
+                    async with asyncio.timeout(timeout):
+                        synthesis = await narrator.narrate(analysis, timeout)
+                    response.answer = resolve_narration(synthesis, analysis)
+                except Exception as error:
+                    LOGGER.info("Narrator fallback reason=%s", type(error).__name__)
+        return {"response": response.model_dump(mode="json"), "next_context": state["next_context"]}
+
     builder = StateGraph(GraphState)
     builder.add_node("interpret", interpret)
     builder.add_node("validate_plan", validate_plan)
     builder.add_node("execute_tools", execute)
-    builder.add_node("finish", finish)
+    builder.add_node("prepare", prepare)
+    builder.add_node("narrate", narrate)
     builder.add_edge(START, "interpret")
     builder.add_edge("interpret", "validate_plan")
     builder.add_conditional_edges(
         "validate_plan",
         lambda state: (
-            "query" if AnalysisPlan.model_validate(state["plan"]).status == "query" else "finish"
+            "query" if AnalysisPlan.model_validate(state["plan"]).status == "query" else "prepare"
         ),
-        {"query": "execute_tools", "finish": "finish"},
+        {"query": "execute_tools", "prepare": "prepare"},
     )
-    builder.add_edge("execute_tools", "finish")
-    builder.add_edge("finish", END)
+    builder.add_edge("execute_tools", "prepare")
+    builder.add_edge("prepare", "narrate")
+    builder.add_edge("narrate", END)
     return builder.compile(checkpointer=checkpointer)
 
 
@@ -421,11 +464,13 @@ async def stream_analysis(
     catalog: Catalog,
     filters: Filters,
     run_id: str,
+    deadline: float | None = None,
 ) -> AsyncIterator[tuple[str, dict[str, object]]]:
     """Reset transient fields on every turn; only the last successful context survives."""
     initial: GraphState = {
         "request": request.model_dump(mode="json"),
         "run_id": run_id,
+        "deadline": deadline,
         "session": session.model_dump(mode="json"),
         "prior_context": context,
         "next_context": context,
@@ -443,5 +488,5 @@ async def stream_analysis(
     ):
         if part["type"] == "custom":
             yield "stage", part["data"]
-        elif part["type"] == "updates" and "finish" in part["data"]:
-            yield "result", part["data"]["finish"]
+        elif part["type"] == "updates" and "narrate" in part["data"]:
+            yield "result", part["data"]["narrate"]

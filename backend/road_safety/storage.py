@@ -13,9 +13,13 @@ from road_safety.contracts import (
     Dashboard,
     Dataset,
     Filters,
+    MetricWidget,
+    MultiChartWidget,
     QuerySpec,
     Session,
     SessionSummary,
+    Widget,
+    check_view_query,
 )
 
 
@@ -60,10 +64,57 @@ def parse_context(value: object) -> AnalysisContext:
 
 def is_vehicle_breakdown(dataset: Dataset) -> bool:
     """Vehicle groups can overlap within an accident and never form a partition."""
-    return dataset.query.group_by == "vehicle_type" and dataset.query.operation not in (
-        "overview",
-        "detail",
-    )
+    return dataset.query.group_by == "vehicle_type" and dataset.query.operation != "overview"
+
+
+def validate_widget(widget: Widget, dataset: Dataset) -> None:
+    check_view_query(widget.type, dataset.query)
+    if is_vehicle_breakdown(dataset) and widget.type in ("metric", "donut_chart"):
+        raise ValueError(
+            "Categorias de veículos podem compartilhar a mesma ocorrência. "
+            "Use barras para representar esses grupos."
+        )
+    columns = {column.key: column for column in dataset.columns}
+    numeric_fields: set[str]
+    if isinstance(widget, MultiChartWidget):
+        text_fields = {"key", "label"}
+        if dataset.query.operation == "multi_metric":
+            numeric_fields = {dataset.query.metric, *dataset.query.metrics}
+        else:
+            text_fields.update(("series_key", "series_label"))
+            numeric_fields = {"value"}
+        if any(
+            field not in columns
+            or columns[field].data_type != "string"
+            or any(not isinstance(row.get(field), str) for row in dataset.rows)
+            for field in text_fields
+        ):
+            raise ValueError("O gráfico exige chaves e rótulos válidos.")
+        indexes = [(row["key"], row.get("series_key")) for row in dataset.rows]
+        if len(indexes) != len(set(indexes)):
+            raise ValueError("O gráfico contém grupos duplicados.")
+        if set(widget.series_keys) - {row["key"] for row in dataset.rows}:
+            raise ValueError("O gráfico referencia uma série desconhecida.")
+        if widget.type == "heatmap" and set(indexes) != {
+            (str(day), f"{hour:02}") for day in range(1, 8) for hour in range(24)
+        }:
+            raise ValueError("O mapa de calor exige todas as combinações de dia e hora.")
+    elif isinstance(widget, MetricWidget):
+        numeric_fields = {widget.field}
+    else:
+        if widget.x_field not in columns:
+            raise ValueError("O widget referencia uma coluna desconhecida.")
+        numeric_fields = {widget.y_field}
+    if any(
+        field not in columns
+        or columns[field].data_type != "number"
+        or any(
+            field not in row or (row[field] is not None and type(row[field]) not in (int, float))
+            for row in dataset.rows
+        )
+        for field in numeric_fields
+    ):
+        raise ValueError("A visualização exige uma coluna numérica válida.")
 
 
 def validate_dashboard(dashboard: Dashboard, datasets: list[Dataset]) -> None:
@@ -78,27 +129,7 @@ def validate_dashboard(dashboard: Dashboard, datasets: list[Dataset]) -> None:
         dataset = by_id.get(widget.dataset_id)
         if dataset is None:
             raise ValueError("O widget referencia um dataset desconhecido.")
-        if is_vehicle_breakdown(dataset) and widget.type in ("metric", "donut_chart"):
-            raise ValueError(
-                "Categorias de veículos podem compartilhar a mesma ocorrência. "
-                "Use barras ou tabela; não representam partes de um total."
-            )
-        columns = {column.key: column for column in dataset.columns}
-        if widget.type == "table":
-            fields = widget.columns
-        elif widget.type == "metric":
-            fields = [widget.field]
-            if widget.aggregation != "count" and columns.get(widget.field):
-                if columns[widget.field].data_type != "number":
-                    raise ValueError("A métrica requer uma coluna numérica.")
-        else:
-            fields = [widget.x_field, widget.y_field]
-            if columns.get(widget.y_field) and columns[widget.y_field].data_type != "number":
-                raise ValueError("O eixo de valores requer uma coluna numérica.")
-            if widget.type == "map_choropleth" and dataset.query.group_by != "uf":
-                raise ValueError("O mapa requer uma agregação por UF.")
-        if not set(fields).issubset(columns):
-            raise ValueError("O widget referencia uma coluna desconhecida.")
+        validate_widget(widget, dataset)
     for layout in dashboard.layouts.values():
         if len({item.i for item in layout}) != len(layout):
             raise ValueError("IDs de layout duplicados.")
@@ -193,15 +224,6 @@ class Storage:
                 "UPDATE sessions SET payload=? WHERE id=?", (session.model_dump_json(), session_id)
             )
         return dashboard
-
-    def dataset(self, dataset_id: str) -> Dataset:
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT payload FROM datasets WHERE id=?", (dataset_id,)
-            ).fetchone()
-        if row is None:
-            raise KeyError(dataset_id)
-        return Dataset.model_validate_json(row[0])
 
     def commit(
         self,

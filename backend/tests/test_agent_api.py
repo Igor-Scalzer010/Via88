@@ -9,10 +9,19 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from road_safety.agents.graph import make_widgets
+from road_safety.agents.narrator import Narration, NarrationInput, brief_answer
 from road_safety.agents.planner import AnalysisPlan, OutputTokenLimitError, PlannedView
 from road_safety.api import create_app
 from road_safety.config import Settings
-from road_safety.contracts import AnalysisResponse, Catalog, Dataset, Filters, QuerySpec
+from road_safety.contracts import (
+    AnalysisResponse,
+    Catalog,
+    Dataset,
+    Filters,
+    MetricEvidence,
+    QuerySpec,
+    Scalar,
+)
 from road_safety.data.demo import create_demo
 from road_safety.data.service import DataService
 from road_safety.storage import AnalysisContext, RequestConflict
@@ -36,11 +45,6 @@ class FixturePlanner:
             return AnalysisPlan(
                 status="clarification", clarification="Qual período deseja consultar?"
             )
-        if question == "detail":
-            return AnalysisPlan(
-                queries=[QuerySpec(operation="detail", filters=filters, limit=3)],
-                views=[PlannedView(query_index=0, type="table")],
-            )
         if question == "clear_filters":
             return AnalysisPlan(
                 queries=[
@@ -54,7 +58,7 @@ class FixturePlanner:
                 ],
                 use_previous_cohort=True,
                 clear_filters=["severity", "roads", "km_min"],
-                views=[PlannedView(query_index=0, type="table")],
+                views=[PlannedView(query_index=0, type="bar_chart")],
             )
         if question == "duplicate":
             query = QuerySpec(operation="ranking", group_by="road_uf", filters=filters, limit=2)
@@ -62,7 +66,7 @@ class FixturePlanner:
                 queries=[query, query.model_copy(deep=True)],
                 views=[
                     PlannedView(query_index=0, type="bar_chart"),
-                    PlannedView(query_index=1, type="table"),
+                    PlannedView(query_index=1, type="metric"),
                 ],
             )
         followup = question in ("followup", "earlier")
@@ -84,7 +88,7 @@ class FixturePlanner:
             reference_analysis_id=(
                 str(prior_context["analyses"][0]["analysis_id"]) if question == "earlier" else None
             ),
-            views=[PlannedView(query_index=0, type=kind), PlannedView(query_index=0, type="table")],
+            views=[PlannedView(query_index=0, type=kind)],
         )
 
 
@@ -136,7 +140,7 @@ def test_overview_without_llm_and_dashboard_validation(data_dir: Path) -> None:
         assert response.json()["status"] == "complete"
         session = client.get(f"/api/sessions/{session_id}").json()
         dashboard = session["dashboard"]
-        assert len(dashboard["widgets"]) == 9
+        assert len(dashboard["widgets"]) == 8
         dashboard["widgets"][0]["field"] = "unknown_field"
         assert (
             client.patch(f"/api/sessions/{session_id}/dashboard", json=dashboard).status_code == 422
@@ -276,15 +280,13 @@ def test_empty_data_and_invalid_requests(tmp_path: Path) -> None:
         assert client.post("/api/chat", json={"message": ""}).status_code == 422
 
 
-def test_isolated_sessions_and_pagination(data_dir: Path) -> None:
+def test_isolated_sessions(data_dir: Path) -> None:
     with TestClient(create_app(settings_for(data_dir), FixturePlanner())) as client:
         session_id = client.post("/api/sessions").json()["id"]
         other_id = client.post("/api/sessions").json()["id"]
         first = question(client, session_id)[-1][1]
         dataset = first["datasets"][0]
-        page = client.get(f"/api/datasets/{dataset['id']}?offset=1&limit=1").json()
-        assert page["rows"] == dataset["rows"][1:2]
-        assert client.get(f"/api/datasets/{dataset['id']}?sort_by=not_a_column").status_code == 422
+        assert client.get(f"/api/datasets/{dataset['id']}").status_code == 404
         other = question(client, other_id, "followup")[-1][1]
         assert other["status"] == "clarification"
         assert not client.get(f"/api/sessions/{other_id}").json()["dashboard"]["widgets"]
@@ -294,10 +296,8 @@ def test_unknown_metric_and_empty_period_preserve_previous_widgets(data_dir: Pat
     class UnknownCountsService(DataService):
         unknown = False
 
-        def query(
-            self, spec: QuerySpec, snapshot_id: str | None = None, *, sort_by: str | None = None
-        ) -> Dataset:
-            dataset = super().query(spec, snapshot_id, sort_by=sort_by)
+        def query(self, spec: QuerySpec, snapshot_id: str | None = None) -> Dataset:
+            dataset = super().query(spec, snapshot_id)
             if self.unknown:
                 return dataset.model_copy(
                     update={"rows": [{**row, "value": None} for row in dataset.rows]}
@@ -363,22 +363,6 @@ def test_post_lock_replay_conflict_ends_with_a_structured_error(
         )
 
 
-def test_detail_paginates_and_sorts_over_the_complete_snapshot(data_dir: Path) -> None:
-    with TestClient(create_app(settings_for(data_dir), FixturePlanner())) as client:
-        session_id = client.post("/api/sessions").json()["id"]
-        result = question(client, session_id, "detail")[-1][1]
-        assert result["status"] == "complete"
-        dataset = result["datasets"][0]
-        assert dataset["row_count"] > len(dataset["rows"])
-        base = f"/api/datasets/{dataset['id']}?limit=3&sort_by=km&sort_direction=ascending"
-        first = client.get(base).json()
-        second = client.get(base + "&offset=3").json()
-        kilometer_values = [row["km"] for row in first["rows"] + second["rows"]]
-        assert kilometer_values == sorted(kilometer_values)
-        assert first["id"] == second["id"] == dataset["id"]
-        assert not ({row["key"] for row in first["rows"]} & {row["key"] for row in second["rows"]})
-
-
 def test_explicit_filter_clears_preserve_exact_cohort_and_unmentioned_filters(
     data_dir: Path,
 ) -> None:
@@ -428,7 +412,9 @@ def test_explicit_filter_clears_preserve_exact_cohort_and_unmentioned_filters(
         assert client.get(f"/api/sessions/{session_id}").json()["active_filters"] == filters
     with pytest.raises(ValidationError):
         AnalysisPlan.model_validate({"clear_filters": ["start_date"]})
-    assert AnalysisPlan(clear_filters=["km_max", "vehicle_types"]).clear_filters == [
+    assert AnalysisPlan(
+        status="clarification", clear_filters=["km_max", "vehicle_types"]
+    ).clear_filters == [
         "km_max",
         "vehicle_types",
     ]
@@ -440,9 +426,8 @@ def test_equivalent_queries_share_one_dataset_without_losing_view_indices(data_d
         response = question(client, session_id, "duplicate")[-1][1]
         assert response["status"] == "complete"
         assert len(response["datasets"]) == len(response["evidence"]) == 1
-        assert response["answer"].count("Base consultada:") == 1
         widgets = [action["widget"] for action in response["dashboard_actions"]]
-        assert [widget["type"] for widget in widgets] == ["bar_chart", "table"]
+        assert [widget["type"] for widget in widgets] == ["bar_chart", "metric"]
         assert all(widget["dataset_id"] == response["datasets"][0]["id"] for widget in widgets)
         restored = client.get(f"/api/sessions/{session_id}").json()
         assert restored["datasets"] == response["datasets"]
@@ -454,10 +439,8 @@ def test_conflicting_payloads_with_the_same_dataset_id_do_not_commit(data_dir: P
     class ConflictingService(DataService):
         calls = 0
 
-        def query(
-            self, spec: QuerySpec, snapshot_id: str | None = None, *, sort_by: str | None = None
-        ) -> Dataset:
-            dataset = super().query(spec, snapshot_id, sort_by=sort_by)
+        def query(self, spec: QuerySpec, snapshot_id: str | None = None) -> Dataset:
+            dataset = super().query(spec, snapshot_id)
             self.calls += 1
             return (
                 dataset.model_copy(update={"title": "conflicting title"})
@@ -495,7 +478,6 @@ def test_vehicle_distribution_uses_bars_and_rejects_partition_or_total_widgets(
                 views=(
                     [
                         PlannedView(query_index=0, type="donut_chart"),
-                        PlannedView(query_index=0, type="table"),
                     ]
                     if explicit_donut
                     else []
@@ -516,15 +498,13 @@ def test_vehicle_distribution_uses_bars_and_rejects_partition_or_total_widgets(
         response = question(client, session_id)[-1][1]
         assert response["status"] == "complete"
         assert response["datasets"][0]["rows"] == expected.rows
-        assert "não some" in response["answer"]
         dashboard = client.get(f"/api/sessions/{session_id}").json()["dashboard"]
-        assert [widget["type"] for widget in dashboard["widgets"]] == ["bar_chart", "table"]
+        assert [widget["type"] for widget in dashboard["widgets"]] == ["bar_chart"]
         assert "não representam partes de um total" in dashboard["widgets"][0]["description"]
         donut_dashboard = {
             **dashboard,
             "widgets": [
                 {**dashboard["widgets"][0], "type": "donut_chart"},
-                dashboard["widgets"][1],
             ],
         }
         invalid_donut = client.patch(f"/api/sessions/{session_id}/dashboard", json=donut_dashboard)
@@ -542,7 +522,6 @@ def test_vehicle_distribution_uses_bars_and_rejects_partition_or_total_widgets(
                     "field": "value",
                     "aggregation": "sum",
                 },
-                dashboard["widgets"][1],
             ],
         }
         invalid_metric = client.patch(
@@ -553,3 +532,213 @@ def test_vehicle_distribution_uses_bars_and_rejects_partition_or_total_widgets(
         assert client.get(f"/api/sessions/{session_id}").json()["dashboard"] == dashboard
     with pytest.raises(ValueError, match="Categorias de veículos"):
         make_widgets([expected], [PlannedView(query_index=0, type="metric")])
+
+
+@pytest.mark.parametrize(
+    ("counts", "pattern", "expected", "absent"),
+    [
+        ((60, 45, 40, 18), "três primeiras posições", "49,95%", None),
+        ((40, 60, 45, 18), "lidera em", "Rio de Janeiro lidera em pessoas", None),
+        ((60, 60, 45, 18), "empatam", "posição 1 em pessoas gravemente feridas", "nessa ordem"),
+        ((None, None, None, None), "registra", "não tem valores suficientes", "três primeiras"),
+    ],
+)
+def test_narrator_uses_validated_rankings_even_when_one_metric_is_missing(
+    data_dir: Path,
+    counts: tuple[int | None, ...],
+    pattern: str,
+    expected: str,
+    absent: str | None,
+) -> None:
+    class RankingPlanner(FixturePlanner):
+        async def plan(
+            self, question: str, prior_context: AnalysisContext, filters: Filters, catalog: Catalog
+        ) -> AnalysisPlan:
+            return AnalysisPlan(
+                queries=[
+                    QuerySpec(
+                        operation="multi_metric",
+                        group_by="uf",
+                        metrics=["severe_injuries"],
+                        rank_each=True,
+                    )
+                ],
+                views=[PlannedView(query_index=0, type="grouped_bar_chart")],
+            )
+
+    class RankingService(DataService):
+        def query(self, spec: QuerySpec, snapshot_id: str | None = None) -> Dataset:
+            result = super().query(spec, snapshot_id)
+            rows: list[dict[str, Scalar]] = [
+                {"key": key, "label": label, "accidents": accidents, "severe_injuries": severe}
+                for key, label, accidents, severe in zip(
+                    ("MG", "RJ", "PR", "SC"),
+                    ("MG", "RJ", "PR", "SC"),
+                    (17647, 13711, 13681, 11500),
+                    counts,
+                    strict=True,
+                )
+            ]
+            return result.model_copy(
+                update={
+                    "rows": rows,
+                    "row_count": len(rows),
+                    "metric_evidence": [
+                        MetricEvidence(
+                            metric="accidents",
+                            definition="Ocorrências registradas",
+                            coverage="partial",
+                            total=90168,
+                        ),
+                        MetricEvidence(
+                            metric="severe_injuries",
+                            definition="Pessoas gravemente feridas",
+                            coverage="none"
+                            if all(count is None for count in counts)
+                            else "partial",
+                            total=None if counts[0] is None else 270,
+                        ),
+                    ],
+                }
+            )
+
+    class UseFacts:
+        calls = 0
+
+        async def narrate(self, analysis: NarrationInput, timeout_seconds: float) -> Narration:
+            self.calls += 1
+            facts = analysis.facts
+            key = next(key for key, value in facts.items() if pattern in value)
+            keys = [key]
+            if "três" in pattern:
+                keys.append(next(key for key, value in facts.items() if "de 90.168" in value))
+            return Narration(text=".\n\n".join("{{" + key + "}}" for key in keys) + ".")
+
+    narrator = UseFacts()
+    app = create_app(
+        settings_for(data_dir), RankingPlanner(), RankingService(data_dir), narrator=narrator
+    )
+    with TestClient(app) as client:
+        session_id = client.post("/api/sessions").json()["id"]
+        last = question(client, session_id, "Quais estados lideram em acidentes e feridos graves?")[
+            -1
+        ]
+        assert last[0] == "completed", last
+        result = AnalysisResponse.model_validate(last[1])
+        assert expected in result.answer, result.answer
+        if absent:
+            assert absent not in result.answer
+        assert narrator.calls == 1
+        assert result.dashboard_actions[0].action == "add"
+        assert result.dashboard_actions[0].widget.type == "grouped_bar_chart"
+        assert (
+            client.get(f"/api/sessions/{session_id}").json()["messages"][-1]["content"]
+            == result.answer
+        )
+
+
+@pytest.mark.parametrize("failure", ["timeout", "unknown_reference", "unbound_number"])
+def test_narrator_failure_keeps_valid_dashboard_and_persists_brief_answer(
+    data_dir: Path, failure: str
+) -> None:
+    class BadNarrator:
+        calls = 0
+        budget = 0.0
+
+        async def narrate(self, analysis: NarrationInput, timeout_seconds: float) -> Narration:
+            self.calls += 1
+            self.budget = timeout_seconds
+            if failure == "timeout":
+                await asyncio.sleep(12)
+            if failure == "unbound_number":
+                return Narration(text="999 acidentes em {{f2}}.")
+            return Narration(text="O resultado foi {{f9999}}.")
+
+    narrator = BadNarrator()
+    with TestClient(
+        create_app(settings_for(data_dir, 2), FixturePlanner(), narrator=narrator)
+    ) as client:
+        session_id = client.post("/api/sessions").json()["id"]
+        stream = question(client, session_id)
+        assert any(name == "stage" and data["stage"] == "narrate" for name, data in stream)
+        name, response = stream[-1]
+        assert name == "completed", stream
+        result = AnalysisResponse.model_validate(response)
+        assert result.status == "complete"
+        assert result.answer == brief_answer(result.datasets)
+        assert result.dashboard_actions
+        assert narrator.calls == 1
+        assert 0 < narrator.budget < 2
+        stored = client.get(f"/api/sessions/{session_id}").json()
+        assert stored["messages"][-1]["content"] == result.answer
+        assert stored["latest_analysis"]["answer"] == result.answer
+
+
+def test_recorte_resolves_active_filters_and_the_referenced_period(data_dir: Path) -> None:
+    class PeriodPlanner:
+        async def plan(
+            self, question: str, prior_context: AnalysisContext, filters: Filters, catalog: Catalog
+        ) -> AnalysisPlan:
+            resume = question in ("retomar", "novo período")
+            explicit = question == "novo período"
+            return AnalysisPlan(
+                reference_analysis_id=str(prior_context["analyses"][0]["analysis_id"])
+                if resume
+                else None,
+                inherit_previous_period=not explicit,
+                queries=[
+                    QuerySpec(
+                        operation="overview",
+                        filters=Filters.model_validate(
+                            {"start_date": "2025-01-01", "end_date": "2026-01-01"}
+                        )
+                        if explicit
+                        else Filters(),
+                    )
+                ],
+            )
+
+    class PeriodNarrator:
+        async def narrate(self, analysis: NarrationInput, timeout_seconds: float) -> Narration:
+            assert analysis.queries[0]["period_ref"] == "f1"
+            return Narration(text="Consultei o {{f1}}.\n\n{{f2}}.")
+
+    with TestClient(
+        create_app(settings_for(data_dir), PeriodPlanner(), narrator=PeriodNarrator())
+    ) as client:
+        session_id = client.post("/api/sessions").json()["id"]
+        first = events(
+            client.post(
+                "/api/chat",
+                json={
+                    "session_id": session_id,
+                    "request_id": "original",
+                    "message": "total",
+                    "filters": {
+                        "start_date": "2024-01-01",
+                        "end_date": "2025-01-01",
+                        "ufs": ["MG"],
+                    },
+                },
+            )
+        )
+        assert first[-1][0] == "completed", first
+        assert "01/01/2024 a 01/01/2025" in first[-1][1]["answer"]
+        assert first[-1][1]["datasets"][0]["query"]["filters"]["ufs"] == ["MG"]
+        explicit = question(client, session_id, "novo período", "explicit")[-1][1]
+        assert "01/01/2025 a 01/01/2026" in explicit["answer"]
+        resumed = question(client, session_id, "retomar", "resume")[-1][1]
+        assert "01/01/2024 a 01/01/2025" in resumed["answer"]
+
+
+def test_monthly_views_split_selected_groups_into_charts_of_eight(data_dir: Path) -> None:
+    states = ["MG", "RJ", "PR", "SC", "SP", "ES", "MT", "MS", "GO"]
+    dataset = DataService(data_dir).query(
+        QuerySpec(
+            operation="cross_tab", group_by="uf", cross_by="month", filters=Filters(ufs=states)
+        )
+    )
+    widgets = [widget.model_dump() for widget in make_widgets([dataset])]
+    assert [widget["type"] for widget in widgets] == ["multi_line_chart", "multi_line_chart"]
+    assert [len(widget["series_keys"]) for widget in widgets] == [8, 1]
+    assert {group for widget in widgets for group in widget["series_keys"]} == set(states)

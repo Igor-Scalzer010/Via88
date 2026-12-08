@@ -9,6 +9,7 @@ from pathlib import Path
 
 import uvicorn
 
+from road_safety.agents.narrator import Narration, NarrationInput
 from road_safety.agents.planner import AnalysisPlan, PlannedView
 from road_safety.api import create_app
 from road_safety.config import Settings
@@ -27,6 +28,16 @@ class AcceptancePlanner:
         filters: Filters,
         catalog: Catalog,
     ) -> AnalysisPlan:
+        if "adicione" in question.casefold():
+            return AnalysisPlan(
+                append_chart=True,
+                queries=[
+                    QuerySpec(
+                        operation="cross_tab", group_by="weekday", cross_by="hour", filters=filters
+                    )
+                ],
+                views=[PlannedView(query_index=0, type="heatmap")],
+            )
         follow_up = "desses" in question.casefold()
         return AnalysisPlan(
             queries=[
@@ -39,11 +50,15 @@ class AcceptancePlanner:
                 )
             ],
             use_previous_cohort=follow_up,
-            views=[
-                PlannedView(query_index=0, type="bar_chart"),
-                PlannedView(query_index=0, type="table"),
-            ],
+            views=[PlannedView(query_index=0, type="bar_chart")],
         )
+
+
+class AcceptanceNarrator:
+    """Exercise factual substitution and paragraph rendering without external requests."""
+
+    async def narrate(self, analysis: NarrationInput, timeout_seconds: float) -> Narration:
+        return Narration(text="O ranking destaca **{{f2}}**.\n\nConsultei o {{f1}}.")
 
 
 if __name__ == "__main__":
@@ -59,7 +74,9 @@ if __name__ == "__main__":
             openai_model="acceptance-fake",
         )
         uvicorn.run(
-            create_app(settings=settings, planner=AcceptancePlanner()),
+            create_app(
+                settings=settings, planner=AcceptancePlanner(), narrator=AcceptanceNarrator()
+            ),
             host="127.0.0.1",
             port=8011,
         )

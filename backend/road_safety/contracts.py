@@ -10,7 +10,26 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 type Scalar = str | int | float | bool | None
-type Metric = Literal["accidents", "accidents_with_severe", "severe_injuries", "deaths", "injuries"]
+type Metric = Literal[
+    "accidents", "accidents_with_severe", "severe_injuries", "deaths", "injuries", "known_victims"
+]
+type Coverage = Literal["observed", "partial", "none"]
+type MultiChartType = Literal[
+    "heatmap", "grouped_bar_chart", "stacked_bar_chart", "scatter_chart", "multi_line_chart"
+]
+type ViewType = Literal[
+    "metric",
+    "bar_chart",
+    "line_chart",
+    "area_chart",
+    "donut_chart",
+    "map_choropleth",
+    "heatmap",
+    "grouped_bar_chart",
+    "stacked_bar_chart",
+    "scatter_chart",
+    "multi_line_chart",
+]
 type Dimension = Literal[
     "road",
     "road_uf",
@@ -61,15 +80,90 @@ class Cohort(Contract):
 
 
 class QuerySpec(Contract):
-    operation: Literal["ranking", "timeseries", "distribution", "comparison", "detail", "overview"]
+    operation: Literal[
+        "ranking",
+        "timeseries",
+        "distribution",
+        "comparison",
+        "overview",
+        "multi_metric",
+        "cross_tab",
+    ]
     metric: Metric = "accidents"
     group_by: Dimension = "road_uf"
+    metrics: list[Metric] = Field(default_factory=list, max_length=2)
+    rank_each: bool = False
+    cross_by: Dimension | None = None
     filters: Filters = Field(default_factory=Filters)
     comparison_filters: Filters | None = None
     cohort: Cohort | None = None
     limit: int = Field(default=5, ge=1, le=100)
-    offset: int = Field(default=0, ge=0, le=10000000)
     sort: Literal["ascending", "descending"] = "descending"
+
+    @model_validator(mode="after")
+    def check_dimensions_and_metrics(self) -> "QuerySpec":
+        if self.operation == "multi_metric":
+            if self.group_by not in ("uf", "road") or not self.metrics:
+                raise ValueError(
+                    "A consulta multimétrica exige UF ou rodovia e mais de uma métrica."
+                )
+            if len({self.metric, *self.metrics}) != 1 + len(self.metrics):
+                raise ValueError("As métricas da consulta precisam ser distintas.")
+        elif self.metrics or self.rank_each:
+            raise ValueError(
+                "As métricas adicionais e o ranking individual exigem consulta multimétrica."
+            )
+        if self.operation == "cross_tab":
+            if (self.group_by, self.cross_by) not in (
+                ("weekday", "hour"),
+                ("uf", "accident_type"),
+                ("road", "accident_type"),
+                ("uf", "month"),
+                ("road", "month"),
+            ):
+                raise ValueError("As dimensões da consulta cruzada são incompatíveis.")
+            if self.cross_by != "month" and self.metric != "accidents":
+                raise ValueError("O cruzamento por horário ou tipo exige contagem de acidentes.")
+        elif self.cross_by is not None:
+            raise ValueError("A segunda dimensão exige uma consulta cruzada.")
+        return self
+
+
+def check_view_query(view: ViewType, query: QuerySpec) -> None:
+    """Require the validated query shape expected by each renderer."""
+    match view:
+        case "grouped_bar_chart":
+            compatible = query.operation == "multi_metric" and "known_victims" not in (
+                query.metric,
+                *query.metrics,
+            )
+        case "scatter_chart":
+            compatible = (
+                query.operation == "multi_metric"
+                and not query.rank_each
+                and query.metric == "accidents"
+                and bool(query.metrics)
+                and query.metrics[0] in ("severe_injuries", "deaths", "injuries")
+                and (len(query.metrics) == 1 or query.metrics[1] == "known_victims")
+            )
+        case "heatmap" | "stacked_bar_chart" | "multi_line_chart":
+            compatible = (
+                query.operation == "cross_tab"
+                and query.cross_by
+                == {
+                    "heatmap": "hour",
+                    "stacked_bar_chart": "accident_type",
+                    "multi_line_chart": "month",
+                }[view]
+            )
+        case "map_choropleth":
+            compatible = query.operation not in ("multi_metric", "cross_tab", "overview") and (
+                query.group_by == "uf"
+            )
+        case _:
+            compatible = query.operation not in ("multi_metric", "cross_tab")
+    if not compatible:
+        raise ValueError("O tipo de gráfico é incompatível com a consulta.")
 
 
 class Evidence(Contract):
@@ -83,7 +177,7 @@ class Evidence(Contract):
     matched_rows: int
     resources_with_records: int
     resources_total: int
-    coverage: Literal["observed", "partial", "none"]
+    coverage: Coverage
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -92,6 +186,14 @@ class Column(Contract):
     label: str
     data_type: Literal["string", "number", "date"] = "string"
     format: Literal["text", "number", "percent"] = "text"
+
+
+class MetricEvidence(Contract):
+    metric: Metric
+    definition: str
+    coverage: Coverage
+    warnings: list[str] = Field(default_factory=list)
+    total: int | float | None = None
 
 
 class Dataset(Contract):
@@ -103,6 +205,7 @@ class Dataset(Contract):
     row_count: int
     query: QuerySpec
     evidence: Evidence
+    metric_evidence: list[MetricEvidence] = Field(default_factory=list)
 
 
 class WidgetBase(Contract):
@@ -125,9 +228,17 @@ class ChartWidget(WidgetBase):
     sort: Literal["ascending", "descending"] | None = None
 
 
-class TableWidget(WidgetBase):
-    type: Literal["table"]
-    columns: list[str] = Field(default_factory=list)
+class MultiChartWidget(WidgetBase):
+    type: MultiChartType
+    series_keys: list[str] = Field(default_factory=list, max_length=8)
+
+    @model_validator(mode="after")
+    def check_series(self) -> "MultiChartWidget":
+        if bool(self.series_keys) != (self.type == "multi_line_chart"):
+            raise ValueError("Chaves de série são obrigatórias somente para linhas múltiplas.")
+        if len(set(self.series_keys)) != len(self.series_keys):
+            raise ValueError("Chaves de série precisam ser distintas.")
+        return self
 
 
 class MapWidget(WidgetBase):
@@ -137,7 +248,7 @@ class MapWidget(WidgetBase):
 
 
 type Widget = Annotated[
-    MetricWidget | ChartWidget | TableWidget | MapWidget, Field(discriminator="type")
+    MetricWidget | ChartWidget | MultiChartWidget | MapWidget, Field(discriminator="type")
 ]
 
 

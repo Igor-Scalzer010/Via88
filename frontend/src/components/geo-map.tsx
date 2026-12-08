@@ -7,27 +7,57 @@ import maplibregl, {
 import "maplibre-gl/dist/maplibre-gl.css";
 import type { Dataset } from "@/lib/contracts.generated";
 import { number } from "@/lib/utils";
-export default function GeoMap({
-  dataset,
-  xField,
-  yField,
-  onSelect,
-}: {
+type MapProps = {
   dataset: Dataset;
   xField: string;
   yField: string;
   onSelect: (uf: string) => void;
-}) {
+};
+
+function UFBars({ dataset, xField, yField, onSelect, reason }: MapProps & { reason: string }) {
+  const states = dataset.rows
+    .map((row) => {
+      const value = row[yField];
+      return { uf: String(row[xField]), value: typeof value === "number" ? value : null };
+    })
+    .sort((a, b) => (b.value ?? -1) - (a.value ?? -1) || a.uf.localeCompare(b.uf));
+  const maximum = Math.max(1, ...states.map(({ value }) => value ?? 0));
+
+  return (
+    <div className="map-fallback" role="group" aria-label="Barras de resultados por UF">
+      <p>{reason}</p>
+      <ul>
+        {states.map(({ uf, value }) => (
+          <li key={uf}>
+            <button type="button" className="uf-bar" onClick={() => onSelect(uf)}>
+              <strong>{uf}</strong>
+              <span className="uf-bar-track" aria-hidden="true">
+                {value !== null && <i style={{ width: (value / maximum) * 100 + "%" }} />}
+              </span>
+              <span>{value === null ? "Sem informação" : number.format(value)}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+export default function GeoMap({ dataset, xField, yField, onSelect }: MapProps) {
   const container = useRef<HTMLDivElement>(null);
   const selection = useRef(onSelect);
   useEffect(() => {
     selection.current = onSelect;
   }, [onSelect]);
-  const [error, setError] = useState("");
+  const [failure, setFailure] = useState<{ datasetId: string; reason: string }>();
+  const fallback = failure?.datasetId === dataset.id ? failure : undefined;
   useEffect(() => {
     if (!container.current) return;
     const controller = new AbortController();
     let map: maplibregl.Map | undefined;
+    const showFallback = (reason: string) => {
+      if (!controller.signal.aborted) setFailure({ datasetId: dataset.id, reason });
+    };
     void fetch("/api/geography", { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error("A malha geográfica está indisponível.");
@@ -66,6 +96,8 @@ export default function GeoMap({
           fitBoundsOptions: { padding: 24, animate: false },
           attributionControl: { compact: true },
         });
+        map.on("error", () => showFallback("Não foi possível carregar o mapa."));
+        map.on("webglcontextlost", () => showFallback("O mapa está indisponível neste navegador."));
         map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
         map.on("load", () => {
           if (!map) return;
@@ -115,14 +147,24 @@ export default function GeoMap({
         controller.signal.addEventListener("abort", () => observer.disconnect(), { once: true });
       })
       .catch((cause: unknown) => {
-        if (!controller.signal.aborted)
-          setError(cause instanceof Error ? cause.message : "Mapa indisponível.");
+        showFallback(cause instanceof Error ? cause.message : "Mapa indisponível.");
       });
     return () => {
       controller.abort();
       map?.remove();
     };
-  }, [dataset, xField, yField]);
+  }, [dataset, fallback, xField, yField]);
+  if (fallback) {
+    return (
+      <UFBars
+        dataset={dataset}
+        xField={xField}
+        yField={yField}
+        onSelect={onSelect}
+        reason={fallback.reason}
+      />
+    );
+  }
   return (
     <div className="map-widget">
       <div
@@ -130,12 +172,6 @@ export default function GeoMap({
         className="map-canvas"
         aria-label="Mapa dos totais de acidentes por estado"
       />
-      {error && (
-        <div className="map-fallback">
-          <p>{error}</p>
-          <span>Totais por UF disponíveis na tabela.</span>
-        </div>
-      )}
       <span className="map-caption">Totais por UF · sem localização pontual</span>
       <div className="map-legend">
         <span>Cinza: sem informação</span>

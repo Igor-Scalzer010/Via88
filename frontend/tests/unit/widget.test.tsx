@@ -20,29 +20,11 @@ it("localizes saved widget dates and omits partial coverage badges", () => {
   expect(screen.getByText(localized)).toBeInTheDocument();
   expect(screen.queryByText("Cobertura parcial")).not.toBeInTheDocument();
   expect(screen.queryByText("Dados ANTT")).not.toBeInTheDocument();
-  rerender(
-    <WidgetCard
-      {...props}
-      dataset={{
-        ...partial,
-        columns: [
-          ...partial.columns,
-          { key: "data", label: "Data", data_type: "date", format: "text" },
-        ],
-        rows: partial.rows.map((row) => ({ ...row, data: "2025-12-31" })),
-      }}
-      widget={{
-        type: "table",
-        id: "table_partial",
-        title: "Tabela parcial",
-        dataset_id: dataset.id,
-        description,
-        columns: [],
-      }}
-    />,
-  );
+  const chart = result.dashboard_actions[1];
+  if (chart.action === "remove") throw new Error("fixture");
+  rerender(<WidgetCard {...props} widget={{ ...chart.widget, description }} />);
   expect(screen.getByText(localized)).toBeInTheDocument();
-  expect(screen.getAllByText("31/12/2025")).toHaveLength(2);
+  expect(screen.queryByRole("button", { name: "Exibir tabela" })).not.toBeInTheDocument();
   expect(screen.queryByText("Cobertura parcial")).not.toBeInTheDocument();
   expect(screen.getByText("* fim exclusivo")).toBeInTheDocument();
 });
@@ -53,7 +35,25 @@ it("renders metrics from query results and exposes source evidence", () => {
   render(
     <WidgetCard
       widget={action.widget}
-      dataset={dataset}
+      dataset={{
+        ...dataset,
+        metric_evidence: [
+          {
+            metric: "accidents",
+            definition: "Contagem de acidentes",
+            coverage: "observed",
+            total: 20,
+            warnings: [],
+          },
+          {
+            metric: "severe_injuries",
+            definition: "Pessoas gravemente feridas",
+            coverage: "none",
+            total: null,
+            warnings: ["Contagem de feridos graves indisponível."],
+          },
+        ],
+      }}
       pinned={false}
       locked={true}
       onPin={pin}
@@ -66,6 +66,9 @@ it("renders metrics from query results and exposes source evidence", () => {
   expect(pin).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByRole("button", { name: "Ver fontes: Total de acidentes" }));
   expect(screen.getByText("snapshot_test")).toBeInTheDocument();
+  expect(screen.getByText("Pessoas gravemente feridas")).toBeInTheDocument();
+  expect(screen.getByText("Indisponível")).toBeInTheDocument();
+  expect(screen.getByText("Contagem de feridos graves indisponível.")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: /ANTT/ })).toHaveAttribute(
     "href",
     "https://dados.antt.gov.br/dataset/acidentes-rodovias",

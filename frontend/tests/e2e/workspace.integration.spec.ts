@@ -6,13 +6,18 @@ test("real FastAPI, DuckDB and LangGraph retain the exact follow-up cohort and p
   await page.goto("/");
   // The first real proxy request includes a cold Next.js route compilation.
   await expect(page.getByTestId("widget-metric").first()).toBeVisible({ timeout: 45000 });
+  await expect(page.getByRole("group", { name: "Barras de resultados por UF" })).toBeVisible();
   await page.screenshot({ path: "../tmp/via-overview-desktop.png", fullPage: true });
   await page
     .getByLabel("Pergunte sobre os dados")
     .fill("Quais foram as cinco rodovias com mais acidentes nos últimos três anos?");
   await page.getByRole("button", { name: "Enviar pergunta", exact: true }).click();
   await expect(page.getByTestId("widget-bar_chart")).toHaveCount(1);
-  await expect(page.getByRole("button", { name: "Enviar pergunta", exact: true })).toBeVisible();
+  const narrative = page.locator(".message-assistant").last();
+  await expect(narrative.locator("p")).toHaveCount(2);
+  await expect(narrative.locator("p").first()).toContainText("O ranking destaca");
+  await expect(narrative.locator("p strong")).toHaveCount(1);
+  await expect(narrative.locator("p").last()).toContainText("Consultei o período");
   const id = await page.evaluate(() => localStorage.getItem("via-session"));
   const before = SessionSchema.parse(await (await page.request.get(`/api/sessions/${id}`)).json());
   const ranking = before.latest_analysis?.datasets[0];
@@ -78,6 +83,26 @@ test("real FastAPI, DuckDB and LangGraph retain the exact follow-up cohort and p
   await expect(page.getByTestId("widget-bar_chart")).toHaveCount(2);
   await expect(page.getByRole("button", { name: /^Desafixar / })).toHaveCount(1);
   expect(await readLayout()).toEqual(resized);
+  await page
+    .getByLabel("Pergunte sobre os dados")
+    .fill("Adicione um mapa de calor por dia da semana e hora.");
+  await page.getByRole("button", { name: "Enviar pergunta", exact: true }).click();
+  await expect(page.getByText("Adicionei o gráfico ao painel.")).toBeVisible();
+  await expect(page.getByTestId("widget-heatmap")).toHaveCount(1);
+  await expect(page.getByTestId("widget-bar_chart")).toHaveCount(2);
+  const withHeatmap = SessionSchema.parse(
+    await (await page.request.get(`/api/sessions/${id}`)).json(),
+  );
+  expect(withHeatmap.dashboard.widgets.slice(0, -1)).toEqual(after.dashboard.widgets);
+  expect(withHeatmap.latest_analysis?.dashboard_actions.map(({ action }) => action)).toEqual([
+    "add",
+  ]);
+  await page
+    .getByTestId("widget-heatmap")
+    .getByRole("button", { name: /^Ver fontes: / })
+    .click();
+  await expect(page.getByText("EVIDÊNCIA DA ANÁLISE")).toBeVisible();
+  await page.getByRole("button", { name: "Fechar", exact: true }).click();
   await page.screenshot({ path: "../tmp/via-dashboard-desktop.png", fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Painel", exact: true }).click();

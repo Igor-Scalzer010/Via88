@@ -6,10 +6,9 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -17,11 +16,11 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from road_safety.agents.graph import (
     DashboardGraph,
     build_graph,
-    evidence_answer,
     make_widgets,
     replacement_actions,
     stream_analysis,
 )
+from road_safety.agents.narrator import Narrator, OpenAINarrator, brief_answer
 from road_safety.agents.planner import (
     ModelUnavailableError,
     OpenAIPlanner,
@@ -35,13 +34,11 @@ from road_safety.contracts import (
     Catalog,
     ChatRequest,
     Dashboard,
-    Dataset,
     ErrorEvent,
     Filters,
     Health,
     Metric,
     QuerySpec,
-    Scalar,
     Session,
     SessionSummary,
     StageEvent,
@@ -64,11 +61,16 @@ def create_app(
     settings: Settings | None = None,
     planner: Planner | None = None,
     data_service: DataService | None = None,
+    *,
+    narrator: Narrator | None = None,
 ) -> FastAPI:
-    """Build the local, single-worker API with injectable planning for integration tests."""
+    """Build the local API with injectable planning and narration."""
     configuration = settings or Settings()
     service = data_service or DataService(configuration.data_dir)
     selected_planner = planner or OpenAIPlanner(configuration)
+    selected_narrator = narrator
+    if selected_narrator is None and planner is None and configuration.llm_configured:
+        selected_narrator = OpenAINarrator(configuration)
     locks: dict[str, asyncio.Lock] = {}
     stores: list[Storage] = []
     graphs: list[DashboardGraph] = []
@@ -82,7 +84,7 @@ def create_app(
         async with AsyncSqliteSaver.from_conn_string(
             str(configuration.data_dir / "checkpoints.sqlite")
         ) as checkpointer:
-            graphs.append(build_graph(selected_planner, service, checkpointer))
+            graphs.append(build_graph(selected_planner, service, checkpointer, selected_narrator))
             application.state.graph = graphs[0]
             try:
                 yield
@@ -164,46 +166,6 @@ def create_app(
             except ValueError as error:
                 raise HTTPException(422, str(error)) from error
 
-    @application.get("/api/datasets/{dataset_id}", response_model=Dataset)
-    def get_dataset(
-        dataset_id: str,
-        offset: Annotated[int, Query(ge=0)] = 0,
-        limit: Annotated[int, Query(ge=1, le=100)] = 50,
-        sort_by: str | None = None,
-        sort_direction: Literal["ascending", "descending"] = "ascending",
-    ) -> Dataset:
-        try:
-            dataset = storage().dataset(dataset_id)
-        except KeyError as error:
-            raise HTTPException(404, "Resultado não encontrado.") from error
-        if sort_by and sort_by not in {column.key for column in dataset.columns}:
-            raise HTTPException(422, "Coluna de ordenação desconhecida.")
-        if dataset.query.operation == "detail":
-            query = dataset.query.model_copy(
-                update={"offset": offset, "limit": limit, "sort": sort_direction}
-            )
-            try:
-                page = service.query(query, dataset.snapshot_id, sort_by=sort_by)
-            except ValueError as error:
-                raise HTTPException(
-                    503, "O snapshot deste resultado não está disponível."
-                ) from error
-            return page.model_copy(update={"id": dataset.id, "query": dataset.query})
-        rows = dataset.rows
-        if sort_by:
-            non_null = [row for row in rows if row.get(sort_by) is not None]
-            missing = [row for row in rows if row.get(sort_by) is None]
-            selected_column = next(column for column in dataset.columns if column.key == sort_by)
-
-            def sort_key(row: dict[str, Scalar]) -> str | float:
-                value = row[sort_by]
-                if selected_column.data_type == "number" and isinstance(value, (int, float)):
-                    return float(value)
-                return str(value)
-
-            rows = sorted(non_null, key=sort_key, reverse=sort_direction == "descending") + missing
-        return dataset.model_copy(update={"rows": rows[offset : offset + limit]})
-
     async def overview(session_id: str, filters: Filters | None = None) -> AnalysisResponse:
         session_or_404(session_id)
         lock = locks.setdefault(session_id, asyncio.Lock())
@@ -284,7 +246,6 @@ def create_app(
                 [
                     PlannedView(query_index=4, type="line_chart"),
                     PlannedView(query_index=5, type="bar_chart"),
-                    PlannedView(query_index=5, type="table"),
                     PlannedView(query_index=6, type="donut_chart"),
                     PlannedView(query_index=7, type="map_choropleth"),
                 ]
@@ -294,7 +255,7 @@ def create_app(
             response.datasets = datasets
             response.dashboard_actions = replacement_actions(session, widgets)
             response.evidence = [dataset.evidence for dataset in datasets]
-            response.answer = evidence_answer(datasets[:1])
+            response.answer = brief_answer(datasets[:1])
             context.update(
                 {
                     "snapshot_id": current_catalog.snapshot_id,
@@ -367,7 +328,7 @@ def create_app(
                         filters = Filters.model_validate(context["filters"])
                     filters = filters or service.default_filters(current_catalog.snapshot_id)
                     result: dict[str, object] | None = None
-                    async with asyncio.timeout(configuration.run_timeout_seconds):
+                    async with asyncio.timeout(configuration.run_timeout_seconds) as timeout:
                         async for event, payload in stream_analysis(
                             graphs[0],
                             body,
@@ -376,6 +337,7 @@ def create_app(
                             current_catalog,
                             filters,
                             run_id,
+                            timeout.when(),
                         ):
                             if await request.is_disconnected():
                                 return

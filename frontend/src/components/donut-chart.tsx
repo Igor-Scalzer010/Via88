@@ -52,27 +52,16 @@ export function DonutChart({
   return (
     <EChart option={option}>
       {option ? (
-        <table className="w-full text-left text-xs">
-          <caption className="sr-only">{title}</caption>
-          <thead>
-            <tr>
-              <th scope="col">Categoria</th>
-              <th scope="col" className="text-right">
-                {valueLabel}
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {slices.map(({ id, name, value }) => (
-              <tr key={id}>
-                <th scope="row" className="py-1 font-normal">
-                  {name}
-                </th>
-                <td className="text-right tabular-nums">{number.format(value)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <dl aria-label={title} className="w-full text-xs">
+          {slices.map(({ id, name, value }) => (
+            <div key={id} className="flex justify-between gap-4 py-1">
+              <dt>{name}</dt>
+              <dd aria-label={valueLabel} className="tabular-nums">
+                {number.format(value)}
+              </dd>
+            </div>
+          ))}
+        </dl>
       ) : (
         <p className="grid h-full place-items-center text-xs muted">
           Nenhum valor positivo para exibir.

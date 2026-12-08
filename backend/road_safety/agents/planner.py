@@ -9,10 +9,10 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage
 from langchain_openai import ChatOpenAI
 from openai import APITimeoutError, pydantic_function_tool
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from road_safety.config import Settings
-from road_safety.contracts import Catalog, Contract, Filters, QuerySpec
+from road_safety.contracts import Catalog, Contract, Filters, QuerySpec, ViewType, check_view_query
 from road_safety.storage import AnalysisContext
 
 LOGGER = logging.getLogger(__name__)
@@ -20,15 +20,14 @@ LOGGER = logging.getLogger(__name__)
 
 class PlannedView(Contract):
     query_index: int = Field(ge=0, le=7)
-    type: Literal[
-        "metric", "bar_chart", "line_chart", "area_chart", "donut_chart", "table", "map_choropleth"
-    ]
+    type: ViewType
 
 
 class AnalysisPlan(Contract):
     status: Literal["query", "clarification", "insufficient_data"] = "query"
     clarification: str = Field(default="", max_length=1000)
     queries: list[QuerySpec] = Field(default_factory=list, max_length=8)
+    append_chart: bool = False
     use_previous_cohort: bool = False
     reference_analysis_id: str | None = None
     inherit_previous_period: bool = True
@@ -47,6 +46,20 @@ class AnalysisPlan(Contract):
         ]
     ] = Field(default_factory=list, max_length=10)
     views: list[PlannedView] = Field(default_factory=list, max_length=16)
+
+    @model_validator(mode="after")
+    def check_views(self) -> "AnalysisPlan":
+        if self.status == "query" and not self.queries:
+            raise ValueError("O plano precisa consultar os dados.")
+        if self.append_chart and (
+            len(self.queries) != 1 or len(self.views) != 1 or self.views[0].type == "metric"
+        ):
+            raise ValueError("Adicionar um gráfico requer uma consulta e uma visualização.")
+        for view in self.views:
+            if view.query_index >= len(self.queries):
+                raise ValueError("Visualização referencia uma consulta inexistente.")
+            check_view_query(view.type, self.queries[view.query_index])
+        return self
 
 
 class Planner(Protocol):
@@ -85,17 +98,38 @@ acidentes, não só os graves', 'sem filtrar a rodovia' ou 'remova o limite de k
 inclua os campos correspondentes em clear_filters e use os valores padrão desses
 campos em QuerySpec.filters. Esse marcador remove a restrição herdada mesmo se o
 plano copiar um valor anterior. Não marque campos que o usuário não pediu para
-limpar; o período e a coorte exata continuam preservados em uma continuação.
+limpar. Para retirar somente um limite, use km_min ou km_max conforme o pedido.
+Ao usar o período anterior, deixe as datas em branco. Para um novo período
+explícito, use inherit_previous_period=false e informe as duas datas.
 O contexto contém mensagens recentes e metadados de análises anteriores. Quando
 o usuário retomar uma análise anterior específica, use reference_analysis_id
-daquela análise e use_previous_cohort=true para recuperar a coorte exata.
+daquela análise. Use use_previous_cohort=true para recuperar a coorte exata
+quando o pedido retomar aqueles grupos. Se apenas retomar o recorte da análise,
+reference_analysis_id e inherit_previous_period=true recuperam seu período.
 Se a referência anterior não existir, peça esclarecimento. Não recrie um ranking
 global para responder perguntas sobre uma coorte anterior.
-Ranking: bar_chart, table e opcional metric; timeseries: line_chart; distribuição:
-donut_chart ou bar_chart; mapa: map_choropleth exige group_by uf. Detalhe: table.
-Para group_by=vehicle_type use barras e tabela: a mesma ocorrência pode envolver
-múltiplas categorias de veículos. Esses grupos não são partes de um total;
-nunca solicite donut_chart nem um card que some categorias de veículos.
+Ranking: bar_chart e opcional metric; timeseries: line_chart; distribuição:
+donut_chart ou bar_chart; mapa: map_choropleth exige group_by=uf. Para
+group_by=vehicle_type use barras, pois categorias podem compartilhar ocorrências.
+Para comparar métricas nos mesmos estados ou rodovias, use multi_metric com
+group_by=uf ou road, metric para a primeira medida, metrics para as adicionais
+e grouped_bar_chart. Se a pergunta pede quem lidera cada medida, use
+rank_each=true, sort=descending e limit=5, salvo quantidade solicitada. A
+consulta calcula cada ranking e retorna a união dos líderes com ambas as medidas.
+Por exemplo, "quais estados lideram em acidentes e feridos graves?" pede uma
+consulta multi_metric, metric=accidents e metrics=["severe_injuries"].
+Para dispersão use scatter_chart, multi_metric, metric=accidents,
+metrics=["severe_injuries"] por padrão e rank_each=false. Troque a segunda
+medida por injuries ou deaths quando solicitado. Somente para bolhas de vítimas,
+acrescente known_victims em metrics depois da medida de gravidade.
+Use cross_tab com metric=accidents, group_by=weekday e cross_by=hour para
+heatmap. Para stacked_bar_chart, use cross_tab com metric=accidents,
+group_by=uf ou road, cross_by=accident_type e limit=5 salvo pedido diferente.
+Para multi_line_chart, use cross_tab com group_by=uf ou road, cross_by=month e
+a métrica pedida. O servidor divide as séries quando houver mais de oito grupos.
+Se o usuário pedir apenas para adicionar um gráfico, use append_chart=true
+com exatamente uma consulta e uma visualização de gráfico. O painel
+anterior será preservado. Se pedirem uma análise ou interpretação, use append_chart=false.
 Comparações entre períodos explícitos usam filters para o período atual e
 comparison_filters para o período de referência exato. Por exemplo: comparar
 2025 com 2024 usa [2025-01-01,2026-01-01) e [2024-01-01,2025-01-01), respeitando

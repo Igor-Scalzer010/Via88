@@ -13,7 +13,7 @@ class QueryCommand(Contract):
 def build_query_tool(service: DataService, snapshot_id: str) -> BaseTool:
     @tool(args_schema=QueryCommand)
     def query_accidents(spec: QuerySpec) -> dict[str, object]:
-        """Run a validated ranking, time series, distribution, comparison or detail query."""
+        """Run a validated aggregate, comparison or cross-dimensional query."""
         validated = QuerySpec.model_validate(spec)
         return service.query(validated, snapshot_id).model_dump(mode="json")
 
