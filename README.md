@@ -54,8 +54,14 @@ e preserva o painel anterior.
 Perguntas analíticas com resultados fazem uma chamada faturável adicional ao
 Narrator, com até 768 tokens de saída ou o limite configurado, o que for menor.
 Essa chamada tem até 10 segundos dentro do prazo da análise e zero retentativas.
-Quando a síntese falha, a Via entrega um resumo breve com os gráficos válidos.
+O backend calcula os achados a partir dos resultados, incluindo picos, diferenças
+e participações quando houver base para calculá-las. O Narrator escolhe os achados
+pertinentes à pergunta e escreve a explicação. Quando a síntese falha, a Via
+explica os principais achados em um resumo local e entrega os gráficos válidos.
 Um pedido que só adiciona um gráfico recebe confirmação breve após o planejamento.
+Perguntas como “Que conclusões posso tirar desses gráficos?” usam os resultados
+salvos dos gráficos no painel atual. A resposta fica na mesma conversa e preserva
+os gráficos e o recorte.
 
 O backend registra identificador da chamada, modelo, resultado, duração e consumo
 de tokens de entrada, saída, raciocínio e total, quando fornecidos pelo provedor.

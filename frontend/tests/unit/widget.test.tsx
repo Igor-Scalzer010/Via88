@@ -1,7 +1,13 @@
 import { render, screen, fireEvent } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { expect, it, vi } from "vitest";
 import { WidgetCard } from "../../src/components/widget";
 import { dataset, result } from "../fixtures";
+
+vi.mock("../../src/components/ui/echarts", () => ({
+  default: ({ children }: { children: ReactNode }) => children,
+}));
+
 it("localizes saved widget dates and omits date and status captions", () => {
   const action = result.dashboard_actions[0];
   if (action.action === "remove") throw new Error("fixture");
@@ -106,4 +112,49 @@ it("distinguishes unknown metric values from an observed zero", () => {
     />,
   );
   expect(screen.getByText("0")).toBeInTheDocument();
+});
+
+it("shows the saved scope percentages even when the donut's query omits categories", () => {
+  render(
+    <WidgetCard
+      widget={{
+        id: "donut",
+        type: "donut_chart",
+        title: "Acidentes por tipo",
+        dataset_id: dataset.id,
+        description: "",
+        x_field: "label",
+        y_field: "value",
+        sort: null,
+        show_percentage: true,
+      }}
+      dataset={{
+        ...dataset,
+        query: { ...dataset.query, group_by: "accident_type" },
+        rows: [
+          { key: "rear", label: "Colisão traseira", value: 830 },
+          { key: "side", label: "Colisão lateral", value: 460 },
+        ],
+        metric_evidence: [
+          {
+            metric: "accidents",
+            definition: "Contagem de acidentes",
+            coverage: "observed",
+            total: 3559,
+            warnings: [],
+          },
+        ],
+      }}
+      pinned={false}
+      locked={true}
+      onPin={vi.fn()}
+      onRemove={vi.fn()}
+      onFilter={vi.fn()}
+    />,
+  );
+  expect(screen.getByText("23,32%")).toBeInTheDocument();
+  expect(screen.getByText("12,92%")).toBeInTheDocument();
+  expect(screen.getByText("Demais categorias")).toBeInTheDocument();
+  expect(screen.getByText("63,75%")).toBeInTheDocument();
+  expect(screen.queryByText("830")).not.toBeInTheDocument();
 });

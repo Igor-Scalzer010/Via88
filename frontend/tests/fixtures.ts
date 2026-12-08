@@ -82,6 +82,7 @@ export const result: Response = {
         x_field: "label",
         y_field: "value",
         sort: "descending",
+        show_percentage: false,
       },
     },
   ],

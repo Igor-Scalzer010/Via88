@@ -7,6 +7,24 @@ describe("evidence-backed atomic dashboard", () => {
     expect(applied.dashboard.widgets).toHaveLength(2);
     expect(applied.datasets).toHaveLength(1);
   });
+  it("replaces a group's chart in the same position and rejects a missing target", () => {
+    const before = applyAnalysis(emptyDashboard(), [], result);
+    const [metric, chart] = before.dashboard.widgets;
+    const layout = { i: chart.id, x: 2, y: 4, w: 5, h: 3 };
+    before.dashboard.layouts = { lg: [layout] };
+    const replacement = { ...chart, type: "donut_chart" };
+    const edit = {
+      ...result,
+      datasets: [],
+      dashboard_actions: [{ action: "update", widget: replacement }],
+    };
+    const updated = applyAnalysis(before.dashboard, before.datasets, edit);
+    expect(updated.dashboard.widgets).toEqual([metric, replacement]);
+    expect(updated.dashboard.layouts.lg).toEqual([layout]);
+    expect(() => applyAnalysis(emptyDashboard(), before.datasets, edit)).toThrow(
+      "não está no painel",
+    );
+  });
   it("rejects a whole batch if one widget references a missing dataset", () => {
     const original = emptyDashboard();
     const invalid = {

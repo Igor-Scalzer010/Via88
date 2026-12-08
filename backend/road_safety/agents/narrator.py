@@ -6,33 +6,41 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from time import perf_counter
-from typing import Protocol
+from typing import Literal, Protocol
 
 from langchain_core.messages import AIMessage
 from langchain_openai import ChatOpenAI
 from openai import pydantic_function_tool
 
+from road_safety.agents.findings import (
+    METRIC_LABELS,
+    dashboard_monthly_comparison,
+    dataset_findings,
+    format_number,
+    group_label,
+)
 from road_safety.config import Settings
-from road_safety.contracts import Contract, Dataset, Metric, Scalar
-from road_safety.data.geography import STATES
+from road_safety.contracts import Contract, Dataset, Metric
+from road_safety.data.aggregates import number
 
 LOGGER = logging.getLogger(__name__)
-METRIC_LABELS: dict[Metric, str] = {
-    "accidents": "acidentes",
-    "accidents_with_severe": "acidentes com feridos graves",
-    "severe_injuries": "pessoas gravemente feridas",
-    "deaths": "pessoas mortas",
-    "injuries": "pessoas feridas",
-    "known_victims": "vítimas com contagem conhecida",
-}
-STATE_NAMES = {code: name for code, name in STATES.values()}
 REFERENCE = re.compile(r"\{\{(f\d+)\}\}")
+PARAGRAPH = re.compile(r"\n[ \t]*\n")
 
 SYSTEM_PROMPT = """Você é a Via, analista de acidentes nas rodovias federais concedidas.
-Responda à pergunta diretamente em português. Destaque padrões, relações e
-limites que mudam a leitura. Quando a análise pedir, escreva de dois a cinco
-parágrafos curtos, separados por uma linha em branco. Reserve detalhes de
-metodologia, fontes e avisos para a evidência da análise no painel.
+Responda em português e comece pela conclusão que responde à pergunta.
+Use insights para explicar o padrão e a comparação que ajudam o usário a interpretá-lo.
+Se houver pelo menos dois insights, cite pelo menos dois diferentes em dois ou
+três parágrafos curtos, separados por uma linha em branco. Se só houver um valor
+isolado, responda brevemente com seu recorte. Explique o significado dos achados
+sem repetir os números ou enumerar todos os pontos do gráfico.
+Reserve detalhes de metodologia e fontes para a evidência da análise no painel.
+Quando dashboard for verdadeiro, os fatos já vêm dos gráficos selecionados no
+painel. Use esses valores diretamente, sem pedir ao usuário que os informe.
+Quando o pedido for sobre o conjunto, explique como os achados se relacionam,
+usando as referências calculadas para comparações entre gráficos.
+Respeite as dimensões de cada gráfico. Um mapa de calor de todos os acidentes
+descreve a distribuição horária geral, sem detalhar horários por gravidade.
 Cada item em facts tem uma referência {{fN}} e um trecho pronto para inserir
 literalmente. Use essas referências para valores, datas, códigos de rodovia,
 posições e afirmações sobre coincidência, empates ou participação. Nunca
@@ -57,15 +65,34 @@ class Narration(Contract):
 class InvalidNarration(ValueError):
     """The model returned prose whose factual references cannot be resolved."""
 
+    def __init__(
+        self,
+        reason: Literal[
+            "unresolved_reference",
+            "unbound_value",
+            "missing_share",
+            "insufficient_findings",
+            "missing_structured_result",
+            "incomplete_output",
+            "invalid_structured_result",
+        ],
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
 
 @dataclass
 class NarrationInput:
     question: str
     queries: list[dict[str, object]] = field(default_factory=list)
     facts: dict[str, str] = field(default_factory=dict)
-    highlights: list[str] = field(default_factory=list)
+    insights: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     shares: set[str] = field(default_factory=set)
+    partial: bool = False
+    dashboard: bool = False
+    dashboard_refs: list[str] = field(default_factory=list)
+    dashboard_comparison: str | None = None
 
     def add(self, phrase: str, *, highlight: bool = False, share: bool = False) -> None:
         key = f"f{len(self.facts) + 1}"
@@ -73,36 +100,17 @@ class NarrationInput:
         if share:
             self.shares.add(key)
         if highlight:
-            self.highlights.append(phrase)
+            self.insights.append(key)
 
 
 class Narrator(Protocol):
     async def narrate(self, analysis: NarrationInput, timeout_seconds: float) -> Narration: ...
 
 
-def format_number(value: int | float) -> str:
-    if isinstance(value, int):
-        return f"{value:,}".replace(",", ".")
-    return f"{value:,.2f}".translate(str.maketrans(",.", ".,"))
-
-
-def _number(value: Scalar) -> int | float | None:
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
-
-
 def _period(dataset: Dataset) -> str:
     start = date.fromisoformat(dataset.evidence.start_date).strftime("%d/%m/%Y")
     end = date.fromisoformat(dataset.evidence.end_date).strftime("%d/%m/%Y")
     return f"{start} a {end} (fim exclusivo)"
-
-
-def _group_label(dataset: Dataset, row: dict[str, Scalar]) -> str:
-    label = str(row.get("label") or "O recorte")
-    if dataset.query.operation == "overview":
-        return "O recorte"
-    if dataset.query.group_by == "uf":
-        return STATE_NAMES.get(str(row.get("key")), label)
-    return label
 
 
 def _rank_facts(
@@ -118,9 +126,9 @@ def _rank_facts(
         if metric not in available or metric == "known_victims":
             continue
         values = [
-            (str(row["key"]), _group_label(dataset, row), value)
+            (str(row["key"]), group_label(dataset, row), value)
             for row in dataset.rows
-            if (value := _number(row.get(metric))) is not None
+            if (value := number(row.get(metric))) is not None
         ]
         ordered = sorted(values, key=lambda group: group[0])
         ordered.sort(key=lambda group: group[2], reverse=query.sort == "descending")
@@ -154,6 +162,7 @@ def _rank_facts(
                         f"{names} somam {format_number(top_total)} de "
                         f"{format_number(total)} {METRIC_LABELS[metric]} no recorte "
                         f"({format_number(100 * top_total / total)}%)",
+                        highlight=True,
                         share=True,
                     )
         elif (
@@ -184,21 +193,24 @@ def _rank_facts(
             if value != previous:
                 rank = index
             position = f", posição {rank} em {METRIC_LABELS[metric]}" if query.rank_each else ""
-            analysis.add(
-                f"{label} registra {format_number(value)} {METRIC_LABELS[metric]}{position}",
-                highlight=index == 1,
-            )
             if query.rank_each and index > rank and index == rank + 1:
                 analysis.add(
                     f"{leaders[rank - 1][1]} e {label} empatam na posição {rank} em "
-                    f"{METRIC_LABELS[metric]}, com {format_number(value)} por grupo"
+                    f"{METRIC_LABELS[metric]}, com {format_number(value)} por grupo",
+                    highlight=rank == 1,
                 )
+            analysis.add(
+                f"{label} registra {format_number(value)} {METRIC_LABELS[metric]}{position}",
+                highlight=index == 1 and not (len(leaders) > 1 and leaders[1][2] == value),
+            )
             previous = value
 
 
-def build_narration(question: str, datasets: list[Dataset]) -> NarrationInput:
+def build_narration(
+    question: str, datasets: list[Dataset], *, dashboard: bool = False
+) -> NarrationInput:
     """Supply bounded facts and effective selectors instead of raw database records."""
-    analysis = NarrationInput(question)
+    analysis = NarrationInput(question, dashboard=dashboard)
     period_refs: dict[str, str] = {}
     for dataset in datasets:
         query = dataset.query
@@ -222,6 +234,7 @@ def build_narration(question: str, datasets: list[Dataset]) -> NarrationInput:
             else:
                 available.add(metric)
         query_context: dict[str, object] = {
+            "title": dataset.title,
             "operation": query.operation,
             "group_by": query.group_by,
             "cross_by": query.cross_by,
@@ -251,41 +264,60 @@ def build_narration(question: str, datasets: list[Dataset]) -> NarrationInput:
             ],
         }
         analysis.queries.append(query_context)
+        analysis.partial |= any(
+            (per_metric[metric].coverage if metric in per_metric else dataset.evidence.coverage)
+            == "partial"
+            for metric in available
+        )
+        first_insight = len(analysis.insights)
+        for finding in dataset_findings(dataset, available):
+            analysis.add(finding.text, highlight=True, share=finding.share)
         if query.operation == "multi_metric":
-            _rank_facts(
-                analysis, dataset, available, {key: item.total for key, item in per_metric.items()}
-            )
+            if len(analysis.insights) == first_insight:
+                _rank_facts(
+                    analysis,
+                    dataset,
+                    available,
+                    {key: item.total for key, item in per_metric.items()},
+                )
             query_context["references"] = list(analysis.facts)[before:]
+            if dashboard and len(analysis.insights) > first_insight:
+                analysis.dashboard_refs.append(analysis.insights[first_insight])
             continue
         if query.metric not in available:
             continue
         rows = dataset.rows
         if query.operation in ("cross_tab", "timeseries", "comparison"):
-            observed = [row for row in rows if _number(row.get("value")) is not None]
-            highest = sorted(observed, key=lambda row: _number(row["value"]) or 0, reverse=True)
+            observed = [row for row in rows if number(row.get("value")) is not None]
+            highest = sorted(observed, key=lambda row: number(row["value"]) or 0, reverse=True)
             samples = [*highest[:6], *observed[-4:]]
             rows = list({(row.get("key"), row.get("series_key")): row for row in samples}.values())
-        first_known = True
+        first_known = len(analysis.insights) == first_insight
         for row in rows[:10]:
-            value = _number(row.get("value"))
+            value = number(row.get("value"))
             if value is None:
                 continue
-            label = _group_label(dataset, row)
+            label = group_label(dataset, row)
             if query.operation == "cross_tab":
                 label += f" / {row['series_label']}"
             phrase = f"{label} registra {format_number(value)} {METRIC_LABELS[query.metric]}"
-            previous = _number(row.get("previous_value"))
-            change = _number(row.get("delta_pct"))
+            previous = number(row.get("previous_value"))
+            change = number(row.get("delta_pct"))
             if previous is not None:
                 phrase += (
                     f", ante {format_number(previous)} {METRIC_LABELS[query.metric]} "
                     "no recorte de referência"
                 )
-                if change is not None:
+                if change is not None and previous > 0:
                     phrase += f" (variação de {format_number(change)}%)"
             analysis.add(phrase, highlight=first_known)
             first_known = False
         query_context["references"] = list(analysis.facts)[before:]
+        if dashboard and len(analysis.insights) > first_insight:
+            analysis.dashboard_refs.append(analysis.insights[first_insight])
+    if dashboard and (comparison := dashboard_monthly_comparison(datasets)):
+        analysis.add(comparison.text, highlight=True)
+        analysis.dashboard_comparison = analysis.insights[-1]
     return analysis
 
 
@@ -297,26 +329,49 @@ def _missing_text(analysis: NarrationInput) -> str:
     )
 
 
-def brief_answer(datasets: list[Dataset]) -> str:
-    """Recover with a short deterministic answer if the model is unavailable."""
-    analysis = build_narration("", datasets)
-    if not analysis.highlights:
+def _qualify_answer(text: str, analysis: NarrationInput) -> str:
+    if analysis.partial and "cobertura parcial" not in text.casefold():
+        text += " Os resultados descrevem os registros disponíveis, com cobertura parcial."
+    return text + _missing_text(analysis)
+
+
+def insight_answer(analysis: NarrationInput) -> str:
+    """Explain the strongest findings even when model synthesis is unavailable."""
+    findings = list(dict.fromkeys(analysis.facts[key] for key in analysis.insights))
+    if not findings:
         return "Não encontrei dados suficientes no recorte consultado." + _missing_text(analysis)
-    return ". ".join(analysis.highlights[:2]) + "." + _missing_text(analysis)
+    paragraphs = findings[:2]
+    if len(analysis.dashboard_refs) > 1:
+        paragraphs = [analysis.facts[key] for key in analysis.dashboard_refs[:3]]
+        if analysis.dashboard_comparison:
+            paragraphs[0] = ". ".join(
+                (analysis.facts[analysis.dashboard_comparison], paragraphs[0])
+            )
+    answer = ".\n\n".join(paragraphs) + "."
+    if len(findings) == 1 and analysis.queries[0]["operation"] == "overview":
+        answer = f"No {analysis.queries[0]['period']}, {answer[0].lower()}{answer[1:]}"
+    return _qualify_answer(answer, analysis)
+
+
+def brief_answer(datasets: list[Dataset]) -> str:
+    return insight_answer(build_narration("", datasets))
 
 
 def resolve_narration(narration: Narration, analysis: NarrationInput) -> str:
     text = narration.text.strip()
     references = REFERENCE.findall(text)
     remainder = REFERENCE.sub("", text)
-    if (
-        not references
-        or any(key not in analysis.facts for key in references)
-        or any(character.isnumeric() or character in "{}" for character in remainder)
-        or ("concentr" in remainder.casefold() and analysis.shares.isdisjoint(references))
-    ):
-        raise InvalidNarration("A resposta contém números ou referências sem evidência.")
-    return REFERENCE.sub(lambda match: analysis.facts[match[1]], text) + _missing_text(analysis)
+    if not references or any(key not in analysis.facts for key in references):
+        raise InvalidNarration("unresolved_reference")
+    if any(character.isnumeric() or character in "{}" for character in remainder):
+        raise InvalidNarration("unbound_value")
+    if "concentr" in remainder.casefold() and analysis.shares.isdisjoint(references):
+        raise InvalidNarration("missing_share")
+    available = {analysis.facts[key] for key in analysis.insights}
+    cited = {analysis.facts[key] for key in set(analysis.insights).intersection(references)}
+    if len(available) >= 2 and (len(cited) < 2 or not 2 <= len(PARAGRAPH.split(text)) <= 3):
+        raise InvalidNarration("insufficient_findings")
+    return _qualify_answer(REFERENCE.sub(lambda match: analysis.facts[match[1]], text), analysis)
 
 
 class OpenAINarrator:
@@ -336,7 +391,13 @@ class OpenAINarrator:
         schema = dict(pydantic_function_tool(Narration)["function"])
         structured = model.with_structured_output(schema, method="json_schema", include_raw=True)
         payload = json.dumps(
-            {"question": analysis.question, "queries": analysis.queries, "facts": analysis.facts},
+            {
+                "question": analysis.question,
+                "queries": analysis.queries,
+                "facts": analysis.facts,
+                "insights": analysis.insights,
+                "dashboard": analysis.dashboard,
+            },
             ensure_ascii=False,
         )
         started = perf_counter()
@@ -344,14 +405,16 @@ class OpenAINarrator:
         try:
             result = await structured.ainvoke([("system", SYSTEM_PROMPT), ("human", payload)])
             if not isinstance(result, dict) or not isinstance(result.get("raw"), AIMessage):
-                raise InvalidNarration("A síntese estruturada não foi recebida.")
+                raise InvalidNarration("missing_structured_result")
             raw = result["raw"]
-            if (
-                raw.response_metadata.get("status") == "incomplete"
-                or raw.response_metadata.get("incomplete_details")
-                or result.get("parsing_error")
+            if raw.response_metadata.get("status") == "incomplete" or raw.response_metadata.get(
+                "incomplete_details"
             ):
-                raise InvalidNarration("A síntese está incompleta ou inválida.")
+                raise InvalidNarration("incomplete_output")
+            if result.get("parsing_error") or not isinstance(
+                result.get("parsed"), (dict, Narration)
+            ):
+                raise InvalidNarration("invalid_structured_result")
             return Narration.model_validate(result.get("parsed"))
         finally:
             usage = raw.usage_metadata if raw is not None else None

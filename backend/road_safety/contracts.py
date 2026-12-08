@@ -226,6 +226,13 @@ class ChartWidget(WidgetBase):
     x_field: str = "label"
     y_field: str = "value"
     sort: Literal["ascending", "descending"] | None = None
+    show_percentage: bool = False
+
+    @model_validator(mode="after")
+    def check_percentage(self) -> "ChartWidget":
+        if self.show_percentage and self.type != "donut_chart":
+            raise ValueError("A exibição em percentual exige um gráfico de rosca.")
+        return self
 
 
 class MultiChartWidget(WidgetBase):

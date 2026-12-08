@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from road_safety.agents.dashboard import dashboard_datasets
 from road_safety.agents.graph import make_widgets
 from road_safety.agents.narrator import Narration, NarrationInput, brief_answer
 from road_safety.agents.planner import AnalysisPlan, OutputTokenLimitError, PlannedView
@@ -16,11 +17,13 @@ from road_safety.config import Settings
 from road_safety.contracts import (
     AnalysisResponse,
     Catalog,
+    Dashboard,
     Dataset,
     Filters,
     MetricEvidence,
     QuerySpec,
     Scalar,
+    Session,
 )
 from road_safety.data.demo import create_demo
 from road_safety.data.service import DataService
@@ -612,6 +615,11 @@ def test_narrator_uses_validated_rankings_even_when_one_metric_is_missing(
             keys = [key]
             if "três" in pattern:
                 keys.append(next(key for key, value in facts.items() if "de 90.168" in value))
+            for insight in analysis.insights:
+                if len(set(keys).intersection(analysis.insights)) >= 2:
+                    break
+                if insight not in keys:
+                    keys.append(insight)
             return Narration(text=".\n\n".join("{{" + key + "}}" for key in keys) + ".")
 
     narrator = UseFacts()
@@ -738,7 +746,253 @@ def test_monthly_views_split_selected_groups_into_charts_of_eight(data_dir: Path
             operation="cross_tab", group_by="uf", cross_by="month", filters=Filters(ufs=states)
         )
     )
-    widgets = [widget.model_dump() for widget in make_widgets([dataset])]
+    chart_widgets = make_widgets([dataset])
+    widgets = [widget.model_dump() for widget in chart_widgets]
     assert [widget["type"] for widget in widgets] == ["multi_line_chart", "multi_line_chart"]
     assert [len(widget["series_keys"]) for widget in widgets] == [8, 1]
     assert {group for widget in widgets for group in widget["series_keys"]} == set(states)
+    session = Session(
+        id="test", title="test", datasets=[dataset], dashboard=Dashboard(widgets=chart_widgets)
+    )
+    assert dashboard_datasets(session, []) == [dataset]
+    selected = dashboard_datasets(session, [chart_widgets[1].id])
+    assert {row["key"] for row in selected[0].rows} == set(widgets[1]["series_keys"])
+    assert {row["key"] for row in session.datasets[0].rows} == set(states)
+
+
+def test_inspects_saved_panel_and_preserves_session(data_dir: Path) -> None:
+    class PanelPlanner:
+        async def plan(
+            self, question: str, prior_context: AnalysisContext, filters: Filters, catalog: Catalog
+        ) -> AnalysisPlan:
+            match question:
+                case "criar gráficos":
+                    return AnalysisPlan(
+                        queries=[
+                            QuerySpec(operation="cross_tab", group_by="uf", cross_by="month"),
+                            QuerySpec(operation="cross_tab", group_by="weekday", cross_by="hour"),
+                            QuerySpec(
+                                operation="cross_tab",
+                                group_by="uf",
+                                cross_by="month",
+                                metric="accidents_with_severe",
+                            ),
+                        ],
+                    )
+                case "só o mapa de calor":
+                    (widget,) = [
+                        w for w in prior_context["dashboard_widgets"] if w["type"] == "heatmap"
+                    ]
+                    assert "rows" not in widget
+                    return AnalysisPlan(
+                        status="inspect_dashboard", dashboard_widget_ids=[str(widget["id"])]
+                    )
+                case "gráfico removido":
+                    return AnalysisPlan(
+                        status="inspect_dashboard", dashboard_widget_ids=["removed"]
+                    )
+                case _:
+                    return AnalysisPlan(status="inspect_dashboard")
+
+    class CountingService(DataService):
+        calls = 0
+
+        def query(self, spec: QuerySpec, snapshot_id: str | None = None) -> Dataset:
+            self.calls += 1
+            return super().query(spec, snapshot_id)
+
+    class PanelNarrator:
+        calls: list[int] = []
+
+        async def narrate(self, analysis: NarrationInput, timeout_seconds: float) -> Narration:
+            if not analysis.dashboard:
+                raise TimeoutError
+            self.calls.append(len(analysis.queries))
+            if len(analysis.queries) == 3:
+                raise TimeoutError  # Exercise the dashboard fallback across all three sources.
+            first, second = analysis.insights[:2]
+            return Narration(text=f"{{{{{first}}}}}.\n\n{{{{{second}}}}}.")
+
+    service = CountingService(data_dir)
+    narrator = PanelNarrator()
+    with TestClient(
+        create_app(settings_for(data_dir), PanelPlanner(), service, narrator=narrator)
+    ) as client:
+        session_id = client.post("/api/sessions").json()["id"]
+        url = f"/api/sessions/{session_id}"
+        initial = question(client, session_id, "O que mostra o painel?", "empty")[-1][1]
+        assert initial["status"] == "insufficient_data" and "painel está vazio" in initial["answer"]
+        assert narrator.calls == []
+        response = question(client, session_id, "criar gráficos", "build")[-1][1]
+        assert response["status"] == "complete"
+        before = client.get(url).json()
+        call_count = service.calls
+
+        stream = question(client, session_id, "O que mostram esses três gráficos?", "charts")
+        assert any(event == "stage" and payload["stage"] == "narrate" for event, payload in stream)
+        after = AnalysisResponse.model_validate(stream[-1][1])
+        assert after.status == "complete"
+        assert after.datasets == after.dashboard_actions == []
+        assert len(after.evidence) == 3
+        assert len(after.answer.split("\n\n")) == 3
+        assert "acidentes com feridos graves" in after.answer
+        assert service.calls == call_count
+
+        focused = question(client, session_id, "só o mapa de calor", "heatmap")[-1][1]
+        assert len(focused["evidence"]) == 1 and focused["status"] == "complete"
+        assert narrator.calls == [3, 1]
+        assert service.calls == call_count
+        stored = client.get(url).json()
+        assert stored["dashboard"] == before["dashboard"]
+        assert stored["active_filters"] == before["active_filters"]
+        assert stored["datasets"] == before["datasets"]
+        assert stored["messages"][-1]["content"] == focused["answer"]
+        assert (
+            question(client, session_id, "gráfico removido", "removed")[-1][1]["status"]
+            == "clarification"
+        )
+
+
+def test_updates_only_the_donut_display_in_place(data_dir: Path) -> None:
+    class DonutPlanner:
+        async def plan(
+            self, question: str, prior_context: AnalysisContext, filters: Filters, catalog: Catalog
+        ) -> AnalysisPlan:
+            if question == "criar painel":
+                return AnalysisPlan(
+                    queries=[QuerySpec(operation="ranking", group_by="uf")],
+                    views=[
+                        PlannedView(query_index=0, type="bar_chart"),
+                        PlannedView(query_index=0, type="donut_chart"),
+                    ],
+                )
+            if question == "adicionar rosca por tipo":
+                return AnalysisPlan(
+                    queries=[
+                        QuerySpec(operation="distribution", group_by="accident_type", limit=1)
+                    ],
+                    views=[PlannedView(query_index=0, type="donut_chart")],
+                    append_chart=True,
+                )
+            return AnalysisPlan(
+                status="update_widget",
+                donut_display="absolute" if question == "voltar às contagens" else "percent",
+                dashboard_widget_ids=["removed"] if question == "gráfico removido" else [],
+            )
+
+    with TestClient(create_app(settings_for(data_dir), DonutPlanner())) as client:
+        session_id = client.post("/api/sessions").json()["id"]
+        url = f"/api/sessions/{session_id}"
+        question(client, session_id, "criar painel", "create")
+        question(client, session_id, "adicionar rosca por tipo", "append")
+        before = client.get(url).json()
+        dashboard = before["dashboard"]
+        bar, earlier_donut, donut = dashboard["widgets"]
+        dashboard["layouts"] = {"lg": [{"i": donut["id"], "x": 6, "y": 2, "w": 6, "h": 4}]}
+        assert client.patch(f"{url}/dashboard", json=dashboard).status_code == 200
+
+        stream = question(client, session_id, "atualize essa rosca para percentuais", "percent")
+        assert not any(
+            kind == "stage" and payload["stage"] in ("query", "narrate") for kind, payload in stream
+        )
+        response = stream[-1][1]
+        updated = {**donut, "show_percentage": True}
+        assert response["status"] == "complete"
+        assert response["datasets"] == []
+        assert response["dashboard_actions"] == [{"action": "update", "widget": updated}]
+        saved = client.get(url).json()
+        assert saved["dashboard"] == {**dashboard, "widgets": [bar, earlier_donut, updated]}
+        assert saved["datasets"] == before["datasets"]
+        assert saved["active_filters"] == before["active_filters"]
+
+        original = question(client, session_id, "voltar às contagens", "absolute")[-1][1]
+        assert original["dashboard_actions"] == [{"action": "update", "widget": donut}]
+        stale = question(client, session_id, "gráfico removido", "missing")[-1][1]
+        assert stale["status"] == "clarification" and stale["dashboard_actions"] == []
+        assert client.get(url).json()["dashboard"] == dashboard
+
+
+def test_replaces_or_requeries_a_chart_without_rebuilding_the_panel(data_dir: Path) -> None:
+    class EditPlanner:
+        async def plan(
+            self, question: str, prior_context: AnalysisContext, filters: Filters, catalog: Catalog
+        ) -> AnalysisPlan:
+            if question in ("criar barras", "adicionar linha"):
+                append = question == "adicionar linha"
+                return AnalysisPlan(
+                    queries=[
+                        QuerySpec(
+                            operation="timeseries" if append else "ranking",
+                            group_by="month" if append else "uf",
+                            filters=Filters(ufs=["SP" if append else "ES"]),
+                        )
+                    ],
+                    views=[
+                        PlannedView(query_index=0, type="line_chart" if append else "bar_chart")
+                    ],
+                    append_chart=append,
+                )
+            chart = next(w for w in prior_context["dashboard_widgets"] if w["type"] != "line_chart")
+            target = [str(chart["id"])]
+            if question == "trocar por mapa":
+                return AnalysisPlan(
+                    status="update_widget",
+                    dashboard_widget_ids=target,
+                    views=[PlannedView(query_index=0, type="map_choropleth")],
+                )
+            return AnalysisPlan(
+                status="update_widget",
+                dashboard_widget_ids=target,
+                queries=[
+                    QuerySpec(
+                        operation="cross_tab",
+                        group_by="weekday",
+                        cross_by="hour",
+                        filters=Filters(ufs=["SP"]) if question == "usar SP no mapa" else Filters(),
+                    )
+                ]
+                if question != "tentar troca incompatível"
+                else [],
+                views=[PlannedView(query_index=0, type="heatmap")]
+                if question != "usar SP no mapa"
+                else [],
+            )
+
+    with TestClient(create_app(settings_for(data_dir), EditPlanner())) as client:
+        session_id = client.post("/api/sessions").json()["id"]
+        url = f"/api/sessions/{session_id}"
+        question(client, session_id, "criar barras", "bar")
+        question(client, session_id, "adicionar linha", "line")
+        before = client.get(url).json()
+        dashboard = before["dashboard"]
+        bars, line = dashboard["widgets"]
+        dashboard["layouts"] = {"lg": [{"i": bars["id"], "x": 2, "y": 4, "w": 5, "h": 3}]}
+        assert client.patch(f"{url}/dashboard", json=dashboard).status_code == 200
+
+        incompatible = question(client, session_id, "tentar troca incompatível", "invalid")[-1][1]
+        assert incompatible["status"] == "clarification" and incompatible["dashboard_actions"] == []
+        assert client.get(url).json()["dashboard"] == dashboard
+
+        map_response = question(client, session_id, "trocar por mapa", "map")[-1][1]
+        assert map_response["datasets"] == []
+        (action,) = map_response["dashboard_actions"]
+        assert action["action"] == "update" and action["widget"]["type"] == "map_choropleth"
+        assert action["widget"]["id"] == bars["id"]
+        assert action["widget"]["dataset_id"] == bars["dataset_id"]
+
+        heatmap = question(client, session_id, "trocar por mapa de calor", "heatmap")[-1][1]
+        (action,) = heatmap["dashboard_actions"]
+        assert action["action"] == "update" and action["widget"]["type"] == "heatmap"
+        assert action["widget"]["id"] == bars["id"]
+        assert heatmap["datasets"][0]["query"]["filters"]["ufs"] == ["ES"]
+        assert before["active_filters"]["ufs"] == ["SP"]
+        after = client.get(url).json()
+        assert after["active_filters"] == before["active_filters"]
+        assert after["dashboard"]["widgets"] == [action["widget"], line]
+        assert after["dashboard"]["layouts"] == dashboard["layouts"]
+
+        adjusted = question(client, session_id, "usar SP no mapa", "scope")[-1][1]
+        (action,) = adjusted["dashboard_actions"]
+        assert action["action"] == "update" and action["widget"]["type"] == "heatmap"
+        assert action["widget"]["id"] == bars["id"]
+        assert adjusted["datasets"][0]["query"]["filters"]["ufs"] == ["SP"]

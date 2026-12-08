@@ -232,6 +232,11 @@
           ],
           "default": null,
           "title": "Sort"
+        },
+        "show_percentage": {
+          "default": false,
+          "title": "Show Percentage",
+          "type": "boolean"
         }
       },
       "required": [

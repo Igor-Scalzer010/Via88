@@ -147,6 +147,8 @@ export function validateWidget(widget: Widget, dataset: Dataset): void {
     throw new Error("As categorias de veículos podem compartilhar a mesma ocorrência.");
   if (widget.type === "metric") validateFields(widget, dataset, [], [widget.field]);
   else validateFields(widget, dataset, [widget.x_field], [widget.y_field]);
+  if ("show_percentage" in widget && widget.show_percentage && widget.type !== "donut_chart")
+    throw new Error("A exibição em percentual exige um gráfico de rosca.");
   if (
     widget.type === "map_choropleth" &&
     (dataset.query.group_by !== "uf" || dataset.query.operation === "overview")
@@ -205,6 +207,8 @@ export function applyAnalysis(
       throw new Error("Uma análise contém ações conflitantes para a mesma visualização.");
     changed.add(id);
     if (pinned.has(id)) throw new Error("Uma análise não pode alterar um resultado fixado.");
+    if (action.action === "update" && !widgets.has(id))
+      throw new Error("O gráfico a ser atualizado não está no painel.");
     if (action.action === "remove") widgets.delete(id);
     else {
       const dataset = byId.get(action.widget.dataset_id);

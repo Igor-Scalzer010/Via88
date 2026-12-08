@@ -29,6 +29,7 @@ class AnalysisContext(TypedDict, total=False):
     cohort: dict[str, object] | None
     previous_queries: list[dict[str, object]]
     messages: list[dict[str, str]]
+    dashboard_widgets: list[dict[str, object]]
     analyses: list[dict[str, object]]
 
 
@@ -268,6 +269,8 @@ class Storage:
                 target_id = action.widget_id if action.action == "remove" else action.widget.id
                 if target_id in pinned:
                     raise ValueError("O agente não pode alterar widgets fixados.")
+                if action.action == "update" and target_id not in widgets:
+                    raise ValueError("O gráfico a ser atualizado não está no painel.")
                 if action.action == "remove":
                     widgets.pop(target_id, None)
                 else:
@@ -281,7 +284,13 @@ class Storage:
             validate_dashboard(dashboard, session.datasets)
             session.dashboard = dashboard
             session.latest_analysis = response
-            if response.status == "complete" and context.get("filters"):
+            editing = any(action.action == "update" for action in response.dashboard_actions)
+            if (
+                response.status == "complete"
+                and response.datasets
+                and context.get("filters")
+                and not editing
+            ):
                 session.active_filters = Filters.model_validate(context["filters"])
             if question is not None:
                 session.messages.extend(

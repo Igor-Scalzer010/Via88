@@ -58,7 +58,11 @@ class AcceptanceNarrator:
     """Exercise factual substitution and paragraph rendering without external requests."""
 
     async def narrate(self, analysis: NarrationInput, timeout_seconds: float) -> Narration:
-        return Narration(text="O ranking destaca **{{f2}}**.\n\nConsultei o {{f1}}.")
+        first, *rest = analysis.insights
+        extra = f" {{{{{rest[0]}}}}}." if rest else ""
+        return Narration(
+            text=f"O ranking destaca **{{{{{first}}}}}**.\n\nConsultei o {{{{f1}}}}.{extra}"
+        )
 
 
 if __name__ == "__main__":

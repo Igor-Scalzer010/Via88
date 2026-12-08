@@ -17,13 +17,17 @@ sequenceDiagram
     G->>M: Planejar consultas e gráficos
     M-->>G: Plano tipado
     G->>G: Validar plano
-    G->>D: Ferramentas com SQL parametrizado
-    D-->>G: Resultados e cobertura
-    G->>G: Conferir resultados e preparar gráficos
+    alt Pergunta sobre o painel atual
+        G->>G: Selecionar os datasets salvos dos gráficos exibidos
+    else Nova consulta
+        G->>D: Ferramentas com SQL parametrizado
+        D-->>G: Resultados e cobertura
+    end
+    G->>G: Conferir resultados, calcular achados e preparar gráficos
     opt Pergunta analítica com resultados
         G->>M: Sintetizar pergunta e agregados validados
         M-->>G: Texto com referências aos fatos
-        G->>G: Validar referências ou usar resumo breve
+        G->>G: Validar síntese ou explicar os achados com o resumo local
     end
     G-->>F: Resposta e instruções validadas
     F->>S: Transação de análise, datasets e painel
@@ -61,6 +65,10 @@ Cada sessão mantém o snapshot escolhido. Atualizar a fonte não muda análises
 anteriores; uma investigação nova usa o snapshot ativo. “Desses” significa as
 chaves da coorte retornada, não uma repetição do ranking global. Fixar preserva a
 configuração e o dataset imutável do widget.
+O Planner recebe metadados dos gráficos atuais. Para interpretar o painel, o
+grafo recupera os valores salvos dos gráficos selecionados e o Narrator os usa
+como evidência. Essa resposta atualiza a conversa e conserva os gráficos, os
+filtros ativos e o contexto da última consulta.
 
 ## Ingestão e publicação
 

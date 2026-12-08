@@ -12,7 +12,20 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from road_safety.agents.narrator import Narrator, brief_answer, build_narration, resolve_narration
+from road_safety.agents.dashboard import (
+    dashboard_datasets,
+    dashboard_widget,
+    describe_dashboard,
+    has_donut_percentage,
+)
+from road_safety.agents.narrator import (
+    InvalidNarration,
+    Narrator,
+    brief_answer,
+    build_narration,
+    insight_answer,
+    resolve_narration,
+)
 from road_safety.agents.planner import AnalysisPlan, PlannedView, Planner
 from road_safety.contracts import (
     AnalysisResponse,
@@ -34,7 +47,12 @@ from road_safety.contracts import (
     check_view_query,
 )
 from road_safety.data.service import DataService
-from road_safety.storage import AnalysisContext, is_vehicle_breakdown, validate_dashboard
+from road_safety.storage import (
+    AnalysisContext,
+    is_vehicle_breakdown,
+    validate_dashboard,
+    validate_widget,
+)
 from road_safety.tools.accidents import build_query_tool
 
 
@@ -214,6 +232,33 @@ def replacement_actions(
     ] + [UpsertAction(action="add", widget=widget) for widget in widgets]
 
 
+def edited_widget(target: Widget, dataset: Dataset, plan: AnalysisPlan) -> Widget:
+    """Build exactly one new presentation for the existing dashboard position."""
+    updated = target
+    if plan.queries or plan.views:
+        views = plan.views or [PlannedView(query_index=0, type=target.type)]
+        if views[0].type == "donut_chart" and is_vehicle_breakdown(dataset):
+            raise ValueError("Categorias de veículos se sobrepõem. Use um gráfico de barras.")
+        widgets = make_widgets([dataset], views)
+        if len(widgets) != 1:
+            raise ValueError("O recorte precisa caber em um único gráfico para fazer essa troca.")
+        updated = widgets[0].model_copy(update={"id": target.id})
+
+    if isinstance(updated, ChartWidget) and updated.type == "donut_chart":
+        already_percent = isinstance(target, ChartWidget) and target.show_percentage
+        show_percentage = (
+            already_percent if plan.donut_display is None else plan.donut_display == "percent"
+        )
+        if show_percentage and not has_donut_percentage(updated, dataset):
+            raise ValueError("O gráfico não tem um total verificável para exibir percentuais.")
+        updated = updated.model_copy(update={"show_percentage": show_percentage})
+    elif plan.donut_display is not None:
+        raise ValueError("Selecione um gráfico de rosca para alterar esse formato de exibição.")
+
+    validate_widget(updated, dataset)
+    return updated
+
+
 def build_graph(
     planner: Planner,
     service: DataService,
@@ -226,11 +271,14 @@ def build_graph(
         emit(state, "interpret", "Interpretando a pergunta")
         request = ChatRequest.model_validate(state["request"])
         session = Session.model_validate(state["session"])
-        planning_context = state["prior_context"].copy()
-        planning_context["messages"] = [
-            {"role": message.role, "content": message.content[:3000]}
-            for message in session.messages[-12:]
-        ]
+        planning_context: AnalysisContext = {
+            **state["prior_context"],
+            "messages": [
+                {"role": message.role, "content": message.content[:3000]}
+                for message in session.messages[-12:]
+            ],
+            "dashboard_widgets": describe_dashboard(session),
+        }
         plan = await planner.plan(
             request.message,
             planning_context,
@@ -242,6 +290,41 @@ def build_graph(
     def validate_plan(state: GraphState) -> dict[str, object]:
         emit(state, "validate", "Validando o plano de análise")
         plan = AnalysisPlan.model_validate(state["plan"])
+        if plan.status == "inspect_dashboard":
+            session = Session.model_validate(state["session"])
+            current_ids = {widget.id for widget in session.dashboard.widgets}
+            if set(plan.dashboard_widget_ids) - current_ids:
+                plan = AnalysisPlan(
+                    status="clarification",
+                    clarification="Quais gráficos do painel atual você quer analisar?",
+                )
+            return {"plan": plan.model_dump(mode="json")}
+        editing = plan.status == "update_widget"
+        base = Filters.model_validate(state["filters"])
+        if editing:
+            session = Session.model_validate(state["session"])
+            widget = dashboard_widget(
+                session,
+                plan.dashboard_widget_ids,
+                donut_only=bool(plan.donut_display and not plan.views),
+            )
+            if widget is None or widget.id in session.dashboard.pinned_widget_ids:
+                clarification = (
+                    "Qual gráfico do painel você quer atualizar?"
+                    if widget is None
+                    else "Desafixe o gráfico para poder atualizá-lo."
+                )
+                return {
+                    "plan": AnalysisPlan(
+                        status="clarification", clarification=clarification
+                    ).model_dump(mode="json")
+                }
+            plan.dashboard_widget_ids = [widget.id]
+            query = next(item.query for item in session.datasets if item.id == widget.dataset_id)
+            base = query.filters
+            if isinstance(widget, MultiChartWidget) and widget.series_keys:
+                field = "ufs" if query.group_by == "uf" else "roads"
+                base = base.model_copy(update={field: widget.series_keys})
         prior: dict[str, object] = dict(state["prior_context"])
         if plan.reference_analysis_id:
             prior = next(
@@ -259,7 +342,6 @@ def build_graph(
                 status="clarification",
                 clarification="Qual análise ou grupo anterior você quer retomar?",
             )
-        base = Filters.model_validate(state["filters"])
         continuation = plan.use_previous_cohort or plan.reference_analysis_id is not None
         previous = Filters.model_validate(prior.get("filters", {}))
         defaults = Filters().model_dump(mode="json")
@@ -269,9 +351,10 @@ def build_graph(
             merged.update(
                 {field: value for field, value in chosen.items() if value != defaults[field]}
             )
-            if continuation and plan.inherit_previous_period:
-                merged["start_date"] = previous.start_date
-                merged["end_date"] = previous.end_date
+            if (continuation or editing) and plan.inherit_previous_period:
+                inherited = previous if continuation else base
+                merged["start_date"] = inherited.start_date
+                merged["end_date"] = inherited.end_date
             for field in plan.clear_filters:
                 merged[field] = defaults[field]
             query.filters = Filters.model_validate(merged)
@@ -280,8 +363,14 @@ def build_graph(
         return {"plan": plan.model_dump(mode="json")}
 
     async def execute(state: GraphState) -> dict[str, object]:
-        emit(state, "query", "Consultando os dados da ANTT")
         plan = AnalysisPlan.model_validate(state["plan"])
+        if plan.status == "inspect_dashboard":
+            emit(state, "query", "Recuperando os dados dos gráficos do painel")
+            session = Session.model_validate(state["session"])
+            results = dashboard_datasets(session, plan.dashboard_widget_ids)
+            return {"datasets": [dataset.model_dump(mode="json") for dataset in results]}
+
+        emit(state, "query", "Consultando os dados da ANTT")
         catalog = Catalog.model_validate(state["catalog"])
         if not catalog.snapshot_id:
             return {"datasets": []}
@@ -311,7 +400,44 @@ def build_graph(
         context = state["prior_context"].copy()
         status: Literal["complete", "clarification", "insufficient_data"] = "complete"
         actions: list[RemoveAction | UpsertAction] = []
-        if plan.status != "query":
+        inspecting = plan.status == "inspect_dashboard"
+        editing = plan.status == "update_widget"
+        if editing:
+            target = next(
+                widget
+                for widget in session.dashboard.widgets
+                if widget.id == plan.dashboard_widget_ids[0]
+            )
+            if not plan.queries:
+                datasets = [item for item in session.datasets if item.id == target.dataset_id]
+            if not any(has_values(dataset) for dataset in datasets):
+                status = "insufficient_data"
+                answer = "O recorte não tem valores suficientes para atualizar esse gráfico."
+            else:
+                try:
+                    updated = edited_widget(target, datasets[0], plan)
+                except ValueError as error:
+                    status = "clarification"
+                    answer = str(error)
+                else:
+                    actions = [UpsertAction(action="update", widget=updated)]
+                    answer = "Atualizei o gráfico no painel."
+                    if plan.donut_display is not None:
+                        answer = (
+                            "Atualizei a rosca para exibir percentuais sobre o total do recorte."
+                            if plan.donut_display == "percent"
+                            else "Atualizei a rosca para exibir os valores absolutos."
+                        )
+        elif inspecting:
+            answer = ""
+            if not any(has_values(dataset) for dataset in datasets):
+                status = "insufficient_data"
+                answer = (
+                    "Os gráficos selecionados não têm valores suficientes para análise."
+                    if datasets
+                    else "O painel está vazio. Adicione um gráfico para que eu possa analisá-lo."
+                )
+        elif plan.status in ("clarification", "insufficient_data"):
             status = plan.status
             answer = (
                 plan.clarification
@@ -356,7 +482,7 @@ def build_graph(
                         "layouts": {},
                     }
                 )
-                answer = brief_answer(datasets)
+                answer = ""
             validate_dashboard(dashboard, session.datasets + datasets)
             # The client uses the primary result's effective filters after a successful run.
             datasets.sort(key=has_values, reverse=True)
@@ -389,7 +515,9 @@ def build_graph(
             snapshot_id=catalog.snapshot_id,
             status=status,
             answer=answer,
-            datasets=datasets,
+            datasets=[]
+            if inspecting or (editing and (not plan.queries or not actions))
+            else datasets,
             dashboard_actions=actions,
             evidence=[dataset.evidence for dataset in datasets],
             suggestions=[
@@ -397,7 +525,7 @@ def build_graph(
                 "Compare acidentes e vítimas graves",
             ],
         )
-        if status == "complete":
+        if status == "complete" and plan.status == "query":
             context["analyses"] = (
                 context.get("analyses", [])
                 + [
@@ -415,7 +543,20 @@ def build_graph(
     async def narrate(state: GraphState) -> dict[str, object]:
         response = AnalysisResponse.model_validate(state["response"])
         plan = AnalysisPlan.model_validate(state["plan"])
-        if narrator and response.status == "complete" and not plan.append_chart:
+        if (
+            response.status == "complete"
+            and plan.status in ("query", "inspect_dashboard")
+            and not plan.append_chart
+        ):
+            request = ChatRequest.model_validate(state["request"])
+            inspecting = plan.status == "inspect_dashboard"
+            datasets = (
+                [Dataset.model_validate(value) for value in state["datasets"]]
+                if inspecting
+                else response.datasets
+            )
+            analysis = build_narration(request.message, datasets, dashboard=inspecting)
+            response.answer = insight_answer(analysis)
             deadline = state["deadline"]
             # Leave a little time to finalize the graph and deliver the validated charts.
             timeout = (
@@ -423,16 +564,28 @@ def build_graph(
                 if deadline is None
                 else min(10.0, deadline - asyncio.get_running_loop().time() - 0.2)
             )
-            if timeout > 0:
+            if narrator and timeout > 0:
                 emit(state, "narrate", "Sintetizando os resultados")
                 try:
-                    request = ChatRequest.model_validate(state["request"])
-                    analysis = build_narration(request.message, response.datasets)
                     async with asyncio.timeout(timeout):
                         synthesis = await narrator.narrate(analysis, timeout)
                     response.answer = resolve_narration(synthesis, analysis)
+                except InvalidNarration as error:
+                    LOGGER.info(
+                        "Narrator fallback run_id=%s reason=%s", state["run_id"], error.reason
+                    )
                 except Exception as error:
-                    LOGGER.info("Narrator fallback reason=%s", type(error).__name__)
+                    LOGGER.info(
+                        "Narrator fallback run_id=%s reason=%s",
+                        state["run_id"],
+                        type(error).__name__,
+                    )
+            else:
+                LOGGER.info(
+                    "Narrator fallback run_id=%s reason=%s",
+                    state["run_id"],
+                    "no_time_remaining" if narrator else "unavailable",
+                )
         return {"response": response.model_dump(mode="json"), "next_context": state["next_context"]}
 
     builder = StateGraph(GraphState)
@@ -446,7 +599,11 @@ def build_graph(
     builder.add_conditional_edges(
         "validate_plan",
         lambda state: (
-            "query" if AnalysisPlan.model_validate(state["plan"]).status == "query" else "prepare"
+            "query"
+            if (plan := AnalysisPlan.model_validate(state["plan"])).status
+            in ("query", "inspect_dashboard")
+            or (plan.status == "update_widget" and plan.queries)
+            else "prepare"
         ),
         {"query": "execute_tools", "prepare": "prepare"},
     )

@@ -114,16 +114,17 @@ export function Workspace() {
         content: response.answer,
         analysis_id: response.analysis_id,
       });
-    const activeFilters =
-      response.status === "complete" && response.datasets[0]
-        ? response.datasets[0].query.filters
-        : existing.session.active_filters;
+    const editedChart = response.dashboard_actions.some((action) => action.action === "update");
+    const resultFilters =
+      response.status === "complete" && !editedChart
+        ? response.datasets[0]?.query.filters
+        : undefined;
     const next = {
       session: {
         ...existing.session,
         messages,
         latest_analysis: response,
-        active_filters: activeFilters,
+        active_filters: resultFilters ?? existing.session.active_filters,
       },
       dashboard: applied.dashboard,
       datasets: applied.datasets,
@@ -131,8 +132,7 @@ export function Workspace() {
     current.current = next;
     setView(next);
     setSuggestions(response.suggestions);
-    if (response.status === "complete" && response.datasets[0])
-      setFilters(response.datasets[0].query.filters);
+    if (resultFilters) setFilters(resultFilters);
   }, []);
   const initialize = useCallback(async () => {
     const generation = ++loadGeneration.current;

@@ -245,6 +245,12 @@ export function WidgetCard({
                 valueLabel={seriesLabel}
                 title={title}
                 formatLabel={formatCategory}
+                percentageTotal={
+                  widget.show_percentage
+                    ? dataset.metric_evidence.find(({ metric }) => metric === dataset.query.metric)
+                        ?.total
+                    : null
+                }
               />
             ) : widget.type === "bar_chart" ? (
               <ResponsiveContainer width="100%" height="100%">

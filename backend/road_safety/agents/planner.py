@@ -24,10 +24,14 @@ class PlannedView(Contract):
 
 
 class AnalysisPlan(Contract):
-    status: Literal["query", "clarification", "insufficient_data"] = "query"
+    status: Literal[
+        "query", "inspect_dashboard", "update_widget", "clarification", "insufficient_data"
+    ] = "query"
     clarification: str = Field(default="", max_length=1000)
     queries: list[QuerySpec] = Field(default_factory=list, max_length=8)
     append_chart: bool = False
+    dashboard_widget_ids: list[str] = Field(default_factory=list)
+    donut_display: Literal["absolute", "percent"] | None = None
     use_previous_cohort: bool = False
     reference_analysis_id: str | None = None
     inherit_previous_period: bool = True
@@ -51,11 +55,40 @@ class AnalysisPlan(Contract):
     def check_views(self) -> "AnalysisPlan":
         if self.status == "query" and not self.queries:
             raise ValueError("O plano precisa consultar os dados.")
+        editing = self.status == "update_widget"
+        if self.status == "inspect_dashboard" and (
+            self.queries
+            or self.views
+            or self.append_chart
+            or self.clear_filters
+            or self.reference_analysis_id
+            or self.use_previous_cohort
+        ):
+            raise ValueError("Esta ação usa apenas os resultados já exibidos no painel.")
+        if self.dashboard_widget_ids and self.status not in ("inspect_dashboard", "update_widget"):
+            raise ValueError("IDs de gráficos exigem uma ação no painel.")
+        if self.donut_display is not None and not editing:
+            raise ValueError("O formato de exibição da rosca exige uma edição de gráfico.")
+        if editing and (
+            len(self.dashboard_widget_ids) > 1
+            or len(self.queries) > 1
+            or len(self.views) > 1
+            or self.append_chart
+            or self.reference_analysis_id
+            or self.use_previous_cohort
+            or (self.clear_filters and not self.queries)
+            or not (self.queries or self.views or self.donut_display)
+        ):
+            raise ValueError(
+                "A edição exige um único gráfico e uma alteração de dados ou exibição."
+            )
         if self.append_chart and (
             len(self.queries) != 1 or len(self.views) != 1 or self.views[0].type == "metric"
         ):
             raise ValueError("Adicionar um gráfico requer uma consulta e uma visualização.")
         for view in self.views:
+            if editing and not self.queries and view.query_index == 0:
+                continue  # Index 0 refers to the target's saved dataset.
             if view.query_index >= len(self.queries):
                 raise ValueError("Visualização referencia uma consulta inexistente.")
             check_view_query(view.type, self.queries[view.query_index])
@@ -78,8 +111,8 @@ class OutputTokenLimitError(ValueError):
 
 SYSTEM_PROMPT = """Você é o planejador analítico de um dashboard de acidentes da ANTT.
 Responda apenas pelo schema AnalysisPlan. Os dados abrangem rodovias federais
-concedidas, não toda a malha brasileira. Você não pode escrever SQL, Python,
-React, HTML ou inventar dados. Escolha apenas consultas e visualizações do schema.
+concedidas na nossa base de dados, não toda a malha brasileira. Você não pode escrever código.
+Use apenas operações, consultas e visualizações do schema.
 Cada QuerySpec será executado como uma ferramenta tipada, com SQL parametrizado.
 Use os filtros base fornecidos quando o usuário não escolher outros filtros.
 Datas têm início inclusivo e fim exclusivo. Últimos três anos significa a janela
@@ -90,6 +123,31 @@ accidents conta registros; accidents_with_severe conta acidentes com graves>0;
 severe_injuries soma pessoas gravemente feridas. Não confunda esses conceitos.
 Perguntas sobre risco ajustado por tráfego, causalidade ou coordenadas exatas
 não têm evidência nesses dados: status insufficient_data e motivo claro.
+Para interpretar, resumir ou comparar o que já aparece no painel, use
+status inspect_dashboard, sem queries nem views. Exemplos: "O que esses três
+gráficos mostram?", "Que conclusões posso tirar do painel?" e "Qual é o pico
+no mapa de calor que está na tela?". O servidor tem os valores salvos. O campo
+dashboard_widgets lista os gráficos atuais: deixe dashboard_widget_ids vazio
+para ler o painel inteiro, ou informe os IDs listados para os gráficos citados.
+Se uma referência singular não identificar um gráfico, peça esclarecimento.
+Para atualizar, refazer ou trocar um gráfico existente, use update_widget e
+informe só o ID do gráfico a editar em dashboard_widget_ids. Use título, tipo,
+métrica e recorte para identificar o gráfico; para "esse gráfico", use o
+marcado como is_latest_change se corresponder. Peça esclarecimento quando
+houver mais de um candidato e a referência não resolver a ambiguidade.
+Se a consulta muda, informe uma única QuerySpec. Preserve a operação, métrica,
+dimensões, limite, ordem e coorte salvo quando a mudança pedida exigir ajustes.
+O servidor usa os filtros do gráfico escolhido como base; informe apenas as
+mudanças de filtro. Para mudar apenas o tipo e reaproveitar os dados, deixe
+queries vazio e indique uma visualização em views (query_index=0). Se o novo
+tipo exigir outra estrutura de dados, planeje a QuerySpec correspondente. Para
+preservar o tipo atual ao mudar a consulta, deixe views vazio. Nunca use query
+ou append_chart para atualizar ou trocar um gráfico existente.
+Para mostrar percentuais numa rosca existente, use update_widget com
+donut_display=percent. Use donut_display=absolute para voltar às contagens.
+Se só o formato mudar, omita queries e views. Por exemplo, "atualize essa
+rosca para percentuais" altera apenas o formato da rosca referenciada.
+Pedidos para criar uma análise nova ou adicionar um gráfico usam status query.
 Para 'desses trechos', 'entre esses' ou referência semelhante, marque
 use_previous_cohort=true: o servidor reutilizará exatamente a coorte anterior.
 Mantenha inherit_previous_period=true salvo pedido explícito por outro período.
