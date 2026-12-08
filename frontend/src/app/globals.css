@@ -508,17 +508,6 @@ button {
   height: 100%;
   overflow: auto;
 }
-.widget-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 5px;
-  border-top: 1px solid var(--border);
-  margin: 12px 18px 0;
-  padding: 11px 0 12px;
-  font-size: 9px;
-  color: var(--subtle);
-}
 .metric-card .widget-header {
   padding-top: 15px;
 }

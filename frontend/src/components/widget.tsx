@@ -30,8 +30,7 @@ function formatWidgetText(text: string): string {
   return text
     .replace(
       /\bPeríodo \[(\d{4}-\d{2}-\d{2}), (\d{4}-\d{2}-\d{2})\)/g,
-      (_, start: string, end: string) =>
-        `Período de ${formatDate(start)} a ${formatDate(end)} (fim exclusivo)`,
+      (_, start: string, end: string) => `Período de ${formatDate(start)} a ${formatDate(end)}`,
     )
     .replace(/\b\d{4}-\d{2}-\d{2}\b/g, (date) => formatDate(date));
 }
@@ -61,7 +60,7 @@ export function Sources({ dataset }: { dataset: Dataset }) {
         <div>
           <dt>Período consultado</dt>
           <dd>
-            {formatDate(evidence.start_date)} a {formatDate(evidence.end_date)} (fim exclusivo)
+            {formatDate(evidence.start_date)} a {formatDate(evidence.end_date)}
           </dd>
         </div>
         {dataset.metric_evidence.length === 0 && (
@@ -223,13 +222,7 @@ export function WidgetCard({
         <div className="metric-body">
           <strong>{value === null ? "Sem informação" : number.format(value)}</strong>
           <p>{description}</p>
-          {(synthetic || pinned) && (
-            <span className="metric-footer">
-              {synthetic && "Demonstração"}
-              {synthetic && pinned && " · "}
-              {pinned && "Fixado"}
-            </span>
-          )}
+          {synthetic && <span className="metric-footer">Demonstração</span>}
         </div>
       ) : (
         <>
@@ -359,12 +352,6 @@ export function WidgetCard({
               </ResponsiveContainer>
             )}
           </div>
-          <footer className="widget-footer">
-            <span>
-              {formatDate(dataset.evidence.start_date)} — {formatDate(dataset.evidence.end_date)}*
-            </span>
-            <span>{pinned ? "Fixado · " : ""}* fim exclusivo</span>
-          </footer>
         </>
       )}
     </article>

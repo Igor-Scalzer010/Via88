@@ -2,31 +2,35 @@ import { render, screen, fireEvent } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { WidgetCard } from "../../src/components/widget";
 import { dataset, result } from "../fixtures";
-it("localizes saved widget dates and omits partial coverage badges", () => {
+it("localizes saved widget dates and omits date and status captions", () => {
   const action = result.dashboard_actions[0];
   if (action.action === "remove") throw new Error("fixture");
   const partial = { ...dataset, evidence: { ...dataset.evidence, coverage: "partial" as const } };
   const props = {
     dataset: partial,
-    pinned: false,
+    pinned: true,
     locked: true,
     onPin: vi.fn(),
     onRemove: vi.fn(),
     onFilter: vi.fn(),
   };
   const description = "Contagem de acidentes. Período [2023-01-01, 2026-01-01).";
-  const localized = "Contagem de acidentes. Período de 01/01/2023 a 01/01/2026 (fim exclusivo).";
+  const localized = "Contagem de acidentes. Período de 01/01/2023 a 01/01/2026.";
   const { rerender } = render(<WidgetCard {...props} widget={{ ...action.widget, description }} />);
   expect(screen.getByText(localized)).toBeInTheDocument();
   expect(screen.queryByText("Cobertura parcial")).not.toBeInTheDocument();
   expect(screen.queryByText("Dados ANTT")).not.toBeInTheDocument();
+  expect(screen.queryByText(/fixado/i)).not.toBeInTheDocument();
   const chart = result.dashboard_actions[1];
   if (chart.action === "remove") throw new Error("fixture");
   rerender(<WidgetCard {...props} widget={{ ...chart.widget, description }} />);
   expect(screen.getByText(localized)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Exibir tabela" })).not.toBeInTheDocument();
   expect(screen.queryByText("Cobertura parcial")).not.toBeInTheDocument();
-  expect(screen.getByText("* fim exclusivo")).toBeInTheDocument();
+  expect(screen.queryByText("01/01/2023 — 01/01/2026")).not.toBeInTheDocument();
+  expect(screen.queryByText(/fim exclusivo|fixado/i)).not.toBeInTheDocument();
+  const pinButton = screen.getByRole("button", { name: /^Desafixar / });
+  expect(pinButton).toHaveAttribute("aria-pressed", "true");
 });
 it("renders metrics from query results and exposes source evidence", () => {
   const action = result.dashboard_actions[0];
@@ -65,6 +69,7 @@ it("renders metrics from query results and exposes source evidence", () => {
   fireEvent.click(screen.getByRole("button", { name: "Fixar resultado Total de acidentes" }));
   expect(pin).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByRole("button", { name: "Ver fontes: Total de acidentes" }));
+  expect(screen.getByText("01/01/2023 a 01/01/2026")).toBeInTheDocument();
   expect(screen.getByText("snapshot_test")).toBeInTheDocument();
   expect(screen.getByText("Pessoas gravemente feridas")).toBeInTheDocument();
   expect(screen.getByText("Indisponível")).toBeInTheDocument();
