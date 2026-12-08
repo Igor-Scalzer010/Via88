@@ -8,20 +8,28 @@ sequenceDiagram
     participant G as LangGraph
     participant D as DuckDB somente leitura
     participant S as SQLite local
+    participant M as Modelo
     U->>N: Pergunta ou continuação
     N->>F: POST /api/chat (sessão, requisição, filtros)
     F->>S: Recuperar contexto e verificar repetição
     F->>G: Executar grafo com thread_id da sessão
     G-->>N: SSE com etapas operacionais
-    G->>G: Interpretar e validar plano tipado
+    G->>M: Planejar consultas e gráficos
+    M-->>G: Plano tipado
+    G->>G: Validar plano
     G->>D: Ferramentas com SQL parametrizado
     D-->>G: Resultados e cobertura
-    G->>G: Conferir evidência e planejar widgets
+    G->>G: Conferir resultados e preparar gráficos
+    opt Pergunta analítica com resultados
+        G->>M: Sintetizar pergunta e agregados validados
+        M-->>G: Texto com referências aos fatos
+        G->>G: Validar referências ou usar resumo breve
+    end
     G-->>F: Resposta e instruções validadas
     F->>S: Transação de análise, datasets e painel
     F-->>N: SSE completed
     N->>N: Validar Zod e aplicar lote
-    N-->>U: Explicação, gráficos e tabelas
+    N-->>U: Explicação e gráficos
 ```
 
 ## Fronteiras de confiança
@@ -31,9 +39,10 @@ Dimensões, métricas, operações e widgets têm vocabulários fechados. String
 filtros são valores parametrizados; não se tornam identificadores SQL. O backend
 valida o plano novamente e executa ferramentas registradas pela aplicação.
 
-Os números da explicação vêm dos resultados calculados. Referências de datasets e
-colunas são conferidas antes da persistência. O frontend valida o contrato inteiro
-e suas referências antes de aplicar qualquer ação. Nenhuma etapa aceita JavaScript,
+Os números da explicação vêm dos resultados calculados. O Narrator referencia
+fatos identificados por métrica, grupo e recorte. O backend resolve essas
+referências, confere datasets e campos dos gráficos e persiste o texto final.
+O frontend valida o contrato inteiro e suas referências antes de aplicar ações. Nenhuma etapa aceita JavaScript,
 JSX, código Python, HTML arbitrário ou configurações executáveis de gráficos.
 
 SSE comunica progresso operacional, não raciocínio interno ou prompts. Uma falha

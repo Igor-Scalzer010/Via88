@@ -4,9 +4,10 @@ Um ambiente de investigação dos acidentes registrados pelas concessionárias d
 rodovias federais na ANTT. Combine filtros, gráficos e perguntas em português;
 continue uma análise sem perder o recorte anterior e fixe resultados para comparar.
 
-O agente descreve análises e widgets em JSON validado. FastAPI executa ferramentas
-tipadas sobre DuckDB, enquanto Next.js renderiza componentes conhecidos. O modelo
-não escreve React, Python ou SQL executável.
+O Planner escolhe consultas e gráficos em JSON validado. O FastAPI executa
+consultas tipadas sobre DuckDB e confere os resultados. O Narrator explica os
+resultados com referências verificadas pelo backend, e o Next.js renderiza o
+painel e a conversa.
 
 ## Executar no Windows
 
@@ -45,12 +46,16 @@ timeouts devem ser positivos e de até 600 segundos. Esforço aceita `none`, `lo
 `medium`, `high`, `xhigh` ou `max`, conforme suporte do modelo escolhido.
 Reinicie o backend após editar `.env`.
 
-Cada pergunta faz uma chamada lógica ao modelo. Com `OPENAI_MAX_RETRIES=0`, não há
-repetição automática; aumentar esse valor permite novas tentativas do SDK em falhas
-e pode aumentar o consumo. O plano continua limitado a oito consultas locais aos
-dados. Elas não são chamadas adicionais à OpenAI. Se o modelo atingir o limite de
-tokens, a aplicação informa que a resposta ficou incompleta e preserva o painel
-anterior; não aumenta o limite nem tenta completar o JSON automaticamente.
+O Planner faz uma chamada lógica por pergunta, com até oito consultas locais.
+Com `OPENAI_MAX_RETRIES=0`, o SDK faz uma tentativa de planejamento. Se o Planner
+atingir o limite de tokens, a aplicação informa que a resposta ficou incompleta
+e preserva o painel anterior.
+
+Perguntas analíticas com resultados fazem uma chamada faturável adicional ao
+Narrator, com até 768 tokens de saída ou o limite configurado, o que for menor.
+Essa chamada tem até 10 segundos dentro do prazo da análise e zero retentativas.
+Quando a síntese falha, a Via entrega um resumo breve com os gráficos válidos.
+Um pedido que só adiciona um gráfico recebe confirmação breve após o planejamento.
 
 O backend registra identificador da chamada, modelo, resultado, duração e consumo
 de tokens de entrada, saída, raciocínio e total, quando fornecidos pelo provedor.
@@ -167,6 +172,33 @@ Mudanças em Pydantic exigem regenerar JSON Schema e Zod:
 cd frontend
 npm.cmd run contracts
 ```
+
+### Troca para a versão com Narrator e painel de gráficos
+
+Faça o reset uma vez, com o backend parado, antes de abrir a aplicação. Essa
+etapa apaga as investigações antigas, incluindo conversas, dashboards,
+resultados salvos e checkpoints. Execute na raiz para usar o diretório de dados
+que o backend lê de `DATA_DIR` ou do valor padrão.
+
+```powershell
+$viaDataDir = & .\.venv\Scripts\python.exe -c 'from road_safety.config import Settings; print(Settings().data_dir.resolve())'
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $viaDataDir -PathType Container)) {
+    throw 'Não foi possível resolver o diretório local de dados da Via.'
+}
+foreach ($viaName in 'app.sqlite', 'checkpoints.sqlite') {
+    foreach ($viaSuffix in '', '-wal', '-shm', '-journal') {
+        $viaPath = Join-Path $viaDataDir ($viaName + $viaSuffix)
+        if (Test-Path -LiteralPath $viaPath -PathType Leaf) {
+            Remove-Item -LiteralPath $viaPath -ErrorAction Stop
+        }
+    }
+}
+```
+
+Suba o backend e verifique `GET /api/sessions` antes de abrir o frontend. A
+resposta deve ser `[]`. Confirme em `GET /api/catalog` que o snapshot ativo está
+disponível. Abra a aplicação, inicie uma investigação e confira se o painel
+inicial consulta o mesmo snapshot.
 
 ## Validação
 
