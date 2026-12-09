@@ -65,10 +65,26 @@ Cada sessão mantém o snapshot escolhido. Atualizar a fonte não muda análises
 anteriores; uma investigação nova usa o snapshot ativo. “Desses” significa as
 chaves da coorte retornada, não uma repetição do ranking global. Fixar preserva a
 configuração e o dataset imutável do widget.
-O Planner recebe metadados dos gráficos atuais. Para interpretar o painel, o
-grafo recupera os valores salvos dos gráficos selecionados e o Narrator os usa
-como evidência. Essa resposta atualiza a conversa e conserva os gráficos, os
-filtros ativos e o contexto da última consulta.
+O Planner recebe metadados dos gráficos atuais, incluindo os IDs da última
+alteração. Para interpretar o painel, o grafo recupera os valores salvos dos
+gráficos selecionados e o Narrator os usa como evidência. Quando o usuário
+responde a um pedido de seleção com os títulos exibidos ou suas abreviações
+inequívocas, o grafo retoma a pergunta original usando esses gráficos. Os insights
+do painel incluem comparações verificadas, como o acumulado entre UFs e a
+diferença entre o dia com maior total e o pico por horário. A resposta dá contexto
+ao recorte e menciona limitações específicas quando elas afetam a conclusão.
+Perguntas sobre a soma mensal por UF usam o agrupamento e os filtros salvos do
+gráfico identificado.
+Consultas do chat guardam seus recortes no histórico. Os filtros ativos são atualizados pela
+visão geral e continuam disponíveis para novas perguntas.
+
+Em um plano de consulta, `dashboard_mode=none` responde pelo chat com evidência,
+`append` acrescenta o lote na ordem do pedido e `replace` refaz os gráficos
+desafixados. Um comando explícito como “Monte um novo dashboard” usa `replace`
+mesmo quando o Planner propõe acrescentar os gráficos. Cada visualização
+referencia sua consulta, e o grafo valida o lote inteiro antes de gerar ações.
+Se o pedido só alterar o painel, o grafo confirma os gráficos aplicados e pula
+a chamada de síntese.
 
 ## Ingestão e publicação
 
