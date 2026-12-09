@@ -4,21 +4,20 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowUp, Check, ChevronDown, LoaderCircle, Sparkles, Square } from "lucide-react";
 import type { Session, Stage } from "@/lib/contracts.generated";
 import { Button } from "@/components/ui/button";
-function MessageText({ content }: { content: string }) {
-  // Evidence summaries support emphasis as text; raw HTML is never interpreted.
-  return (
-    <p>
-      {content
-        .split(/(\*\*[^*]+\*\*)/g)
-        .map((part, index) =>
-          part.startsWith("**") && part.endsWith("**") ? (
-            <strong key={index}>{part.slice(2, -2)}</strong>
-          ) : (
-            part
-          ),
-        )}
+export function MessageText({ content }: { content: string }) {
+  // React renders each fragment as escaped text while CSS preserves soft breaks.
+  const blocks = content.replace(/\r\n?/g, "\n").trim().split(/\n[ \t]*\n(?:[ \t]*\n)*/);
+  return blocks.map((block, blockIndex) => (
+    <p key={blockIndex}>
+      {block.split(/(\*\*[^*]+\*\*)/g).map((part, index) =>
+        part.startsWith("**") && part.endsWith("**") ? (
+          <strong key={index}>{part.slice(2, -2)}</strong>
+        ) : (
+          part
+        ),
+      )}
     </p>
-  );
+  ));
 }
 export function InvestigationChat({
   messages,

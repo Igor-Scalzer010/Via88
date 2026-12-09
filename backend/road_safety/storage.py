@@ -13,9 +13,13 @@ from road_safety.contracts import (
     Dashboard,
     Dataset,
     Filters,
+    MetricWidget,
+    MultiChartWidget,
     QuerySpec,
     Session,
     SessionSummary,
+    Widget,
+    check_view_query,
 )
 
 
@@ -25,7 +29,9 @@ class AnalysisContext(TypedDict, total=False):
     cohort: dict[str, object] | None
     previous_queries: list[dict[str, object]]
     messages: list[dict[str, str]]
+    dashboard_widgets: list[dict[str, object]]
     analyses: list[dict[str, object]]
+    latest_widget_ids: list[str]
 
 
 class RequestConflict(ValueError):
@@ -55,15 +61,69 @@ def parse_context(value: object) -> AnalysisContext:
     if not isinstance(history, list) or any(not isinstance(item, dict) for item in history):
         raise ValueError("Histórico de análises inválido.")
     result["analyses"] = history[-12:]
+    widget_ids = value.get("latest_widget_ids")
+    if isinstance(widget_ids, list) and all(isinstance(item, str) for item in widget_ids):
+        result["latest_widget_ids"] = widget_ids
     return result
+
+
+def changed_widget_ids(response: AnalysisResponse) -> list[str]:
+    return [action.widget.id for action in response.dashboard_actions if action.action != "remove"]
 
 
 def is_vehicle_breakdown(dataset: Dataset) -> bool:
     """Vehicle groups can overlap within an accident and never form a partition."""
-    return dataset.query.group_by == "vehicle_type" and dataset.query.operation not in (
-        "overview",
-        "detail",
-    )
+    return dataset.query.group_by == "vehicle_type" and dataset.query.operation != "overview"
+
+
+def validate_widget(widget: Widget, dataset: Dataset) -> None:
+    check_view_query(widget.type, dataset.query)
+    if is_vehicle_breakdown(dataset) and widget.type in ("metric", "donut_chart"):
+        raise ValueError(
+            "Categorias de veículos podem compartilhar a mesma ocorrência. "
+            "Use barras para representar esses grupos."
+        )
+    columns = {column.key: column for column in dataset.columns}
+    numeric_fields: set[str]
+    if isinstance(widget, MultiChartWidget):
+        text_fields = {"key", "label"}
+        if dataset.query.operation == "multi_metric":
+            numeric_fields = {dataset.query.metric, *dataset.query.metrics}
+        else:
+            text_fields.update(("series_key", "series_label"))
+            numeric_fields = {"value"}
+        if any(
+            field not in columns
+            or columns[field].data_type != "string"
+            or any(not isinstance(row.get(field), str) for row in dataset.rows)
+            for field in text_fields
+        ):
+            raise ValueError("O gráfico exige chaves e rótulos válidos.")
+        indexes = [(row["key"], row.get("series_key")) for row in dataset.rows]
+        if len(indexes) != len(set(indexes)):
+            raise ValueError("O gráfico contém grupos duplicados.")
+        if set(widget.series_keys) - {row["key"] for row in dataset.rows}:
+            raise ValueError("O gráfico referencia uma série desconhecida.")
+        if widget.type == "heatmap" and set(indexes) != {
+            (str(day), f"{hour:02}") for day in range(1, 8) for hour in range(24)
+        }:
+            raise ValueError("O mapa de calor exige todas as combinações de dia e hora.")
+    elif isinstance(widget, MetricWidget):
+        numeric_fields = {widget.field}
+    else:
+        if widget.x_field not in columns:
+            raise ValueError("O widget referencia uma coluna desconhecida.")
+        numeric_fields = {widget.y_field}
+    if any(
+        field not in columns
+        or columns[field].data_type != "number"
+        or any(
+            field not in row or (row[field] is not None and type(row[field]) not in (int, float))
+            for row in dataset.rows
+        )
+        for field in numeric_fields
+    ):
+        raise ValueError("A visualização exige uma coluna numérica válida.")
 
 
 def validate_dashboard(dashboard: Dashboard, datasets: list[Dataset]) -> None:
@@ -78,27 +138,7 @@ def validate_dashboard(dashboard: Dashboard, datasets: list[Dataset]) -> None:
         dataset = by_id.get(widget.dataset_id)
         if dataset is None:
             raise ValueError("O widget referencia um dataset desconhecido.")
-        if is_vehicle_breakdown(dataset) and widget.type in ("metric", "donut_chart"):
-            raise ValueError(
-                "Categorias de veículos podem compartilhar a mesma ocorrência. "
-                "Use barras ou tabela; não representam partes de um total."
-            )
-        columns = {column.key: column for column in dataset.columns}
-        if widget.type == "table":
-            fields = widget.columns
-        elif widget.type == "metric":
-            fields = [widget.field]
-            if widget.aggregation != "count" and columns.get(widget.field):
-                if columns[widget.field].data_type != "number":
-                    raise ValueError("A métrica requer uma coluna numérica.")
-        else:
-            fields = [widget.x_field, widget.y_field]
-            if columns.get(widget.y_field) and columns[widget.y_field].data_type != "number":
-                raise ValueError("O eixo de valores requer uma coluna numérica.")
-            if widget.type == "map_choropleth" and dataset.query.group_by != "uf":
-                raise ValueError("O mapa requer uma agregação por UF.")
-        if not set(fields).issubset(columns):
-            raise ValueError("O widget referencia uma coluna desconhecida.")
+        validate_widget(widget, dataset)
     for layout in dashboard.layouts.values():
         if len({item.i for item in layout}) != len(layout):
             raise ValueError("IDs de layout duplicados.")
@@ -162,9 +202,26 @@ class Storage:
             row = connection.execute(
                 "SELECT context FROM sessions WHERE id=?", (session_id,)
             ).fetchone()
-        if row is None:
-            raise KeyError(session_id)
-        return parse_context(json.loads(row[0]))
+            if row is None:
+                raise KeyError(session_id)
+            context = parse_context(json.loads(row[0]))
+            if "latest_widget_ids" not in context:
+                # Older sessions may have chat responses after the last chart change.
+                row = connection.execute(
+                    """
+                    SELECT payload FROM responses
+                    WHERE session_id=? AND EXISTS (
+                        SELECT 1 FROM json_each(payload, '$.dashboard_actions')
+                        WHERE json_extract(value, '$.action') IN ('add', 'update')
+                    )
+                    ORDER BY rowid DESC LIMIT 1
+                    """,
+                    (session_id,),
+                ).fetchone()
+                context["latest_widget_ids"] = (
+                    changed_widget_ids(AnalysisResponse.model_validate_json(row[0])) if row else []
+                )
+        return context
 
     def replay(self, session_id: str, request_id: str, fingerprint: str) -> AnalysisResponse | None:
         with self._connect() as connection:
@@ -194,23 +251,16 @@ class Storage:
             )
         return dashboard
 
-    def dataset(self, dataset_id: str) -> Dataset:
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT payload FROM datasets WHERE id=?", (dataset_id,)
-            ).fetchone()
-        if row is None:
-            raise KeyError(dataset_id)
-        return Dataset.model_validate_json(row[0])
-
     def commit(
         self,
         response: AnalysisResponse,
         context: AnalysisContext,
         fingerprint: str,
         question: str | None = None,
+        *,
+        refresh_dashboard: bool = False,
     ) -> AnalysisResponse:
-        """Atomically save a validated response and apply its unpinned widget actions."""
+        """Atomically save a response and apply its dashboard actions."""
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             previous = connection.execute(
@@ -244,8 +294,10 @@ class Storage:
             pinned = set(session.dashboard.pinned_widget_ids)
             for action in response.dashboard_actions:
                 target_id = action.widget_id if action.action == "remove" else action.widget.id
-                if target_id in pinned:
+                if target_id in pinned and not (refresh_dashboard and action.action == "update"):
                     raise ValueError("O agente não pode alterar widgets fixados.")
+                if action.action == "update" and target_id not in widgets:
+                    raise ValueError("O gráfico a ser atualizado não está no painel.")
                 if action.action == "remove":
                     widgets.pop(target_id, None)
                 else:
@@ -259,7 +311,9 @@ class Storage:
             validate_dashboard(dashboard, session.datasets)
             session.dashboard = dashboard
             session.latest_analysis = response
-            if response.status == "complete" and context.get("filters"):
+            if not refresh_dashboard and (changed := changed_widget_ids(response)):
+                context["latest_widget_ids"] = changed
+            if question is None and response.status == "complete" and context.get("filters"):
                 session.active_filters = Filters.model_validate(context["filters"])
             if question is not None:
                 session.messages.extend(

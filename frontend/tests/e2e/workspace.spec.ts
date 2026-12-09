@@ -117,8 +117,8 @@ test("investigates with context, preserves a pinned snapshot and renders evidenc
   await page.getByRole("button", { name: "Ver fontes: Acidentes graves nessas rodovias" }).click();
   await expect(page.getByText("snapshot_test", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Fechar", exact: true }).click();
-  await page.getByRole("button", { name: "Exibir tabela", exact: true }).click();
-  await expect(page.getByRole("cell", { name: "BR-101", exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Exibir tabela", exact: true })).toHaveCount(0);
+  await expect(page.getByTestId("widget-bar_chart")).toBeVisible();
 });
 test("keeps deterministic exploration available without an LLM key", async ({ page }) => {
   await page.route("**/api/**", async (route) => {

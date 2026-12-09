@@ -7,6 +7,24 @@ describe("evidence-backed atomic dashboard", () => {
     expect(applied.dashboard.widgets).toHaveLength(2);
     expect(applied.datasets).toHaveLength(1);
   });
+  it("replaces a group's chart in the same position and rejects a missing target", () => {
+    const before = applyAnalysis(emptyDashboard(), [], result);
+    const [metric, chart] = before.dashboard.widgets;
+    const layout = { i: chart.id, x: 2, y: 4, w: 5, h: 3 };
+    before.dashboard.layouts = { lg: [layout] };
+    const replacement = { ...chart, type: "donut_chart" };
+    const edit = {
+      ...result,
+      datasets: [],
+      dashboard_actions: [{ action: "update", widget: replacement }],
+    };
+    const updated = applyAnalysis(before.dashboard, before.datasets, edit);
+    expect(updated.dashboard.widgets).toEqual([metric, replacement]);
+    expect(updated.dashboard.layouts.lg).toEqual([layout]);
+    expect(() => applyAnalysis(emptyDashboard(), before.datasets, edit)).toThrow(
+      "não está no painel",
+    );
+  });
   it("rejects a whole batch if one widget references a missing dataset", () => {
     const original = emptyDashboard();
     const invalid = {
@@ -57,6 +75,33 @@ describe("evidence-backed atomic dashboard", () => {
       }),
     ).toThrow("fixado");
     expect(first.dashboard.widgets.some((widget) => widget.id === "metric_test")).toBe(true);
+  });
+  it("updates the data behind a pinned widget when filters are applied", () => {
+    const before = applyAnalysis(emptyDashboard(), [], result);
+    const [widget] = before.dashboard.widgets;
+    const filtered = {
+      ...result.datasets[0],
+      id: "dataset_filtered",
+      query: {
+        ...result.datasets[0].query,
+        filters: { ...result.datasets[0].query.filters, ufs: ["MG", "ES", "SP"] },
+      },
+    };
+    before.dashboard.pinned_widget_ids = [widget.id];
+    const refresh = {
+      ...result,
+      datasets: [filtered],
+      dashboard_actions: [{ action: "update", widget: { ...widget, dataset_id: filtered.id } }],
+    };
+    expect(() => applyAnalysis(before.dashboard, before.datasets, refresh)).toThrow("fixado");
+    const after = applyAnalysis(before.dashboard, before.datasets, refresh, {
+      refreshDashboard: true,
+    });
+    expect(after.dashboard.pinned_widget_ids).toEqual([widget.id]);
+    expect(after.dashboard.widgets).toEqual([
+      { ...widget, dataset_id: filtered.id },
+      before.dashboard.widgets[1],
+    ]);
   });
   it("rejects mutation of an existing dataset id", () => {
     const first = applyAnalysis(emptyDashboard(), [], result);

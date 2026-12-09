@@ -25,8 +25,7 @@ const severities = {
   with_injuries: "Com feridos",
 } satisfies Record<Filters["severity"], string>;
 
-const description =
-  "As alterações geram uma nova visão geral. Resultados fixados preservam seu recorte original.";
+const description = "O recorte atualiza os dados dos gráficos que já estão no painel.";
 
 export function FilterPanel({
   filters,

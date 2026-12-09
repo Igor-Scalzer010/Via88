@@ -232,6 +232,11 @@
           ],
           "default": null,
           "title": "Sort"
+        },
+        "show_percentage": {
+          "default": false,
+          "title": "Show Percentage",
+          "type": "boolean"
         }
       },
       "required": [
@@ -388,6 +393,14 @@
       "title": "Column",
       "type": "object"
     },
+    "Coverage": {
+      "enum": [
+        "observed",
+        "partial",
+        "none"
+      ],
+      "type": "string"
+    },
     "Dashboard": {
       "additionalProperties": false,
       "properties": {
@@ -478,6 +491,13 @@
         },
         "evidence": {
           "$ref": "#/$defs/Evidence"
+        },
+        "metric_evidence": {
+          "items": {
+            "$ref": "#/$defs/MetricEvidence"
+          },
+          "title": "Metric Evidence",
+          "type": "array"
         }
       },
       "required": [
@@ -580,13 +600,7 @@
           "type": "integer"
         },
         "coverage": {
-          "enum": [
-            "observed",
-            "partial",
-            "none"
-          ],
-          "title": "Coverage",
-          "type": "string"
+          "$ref": "#/$defs/Coverage"
         },
         "warnings": {
           "items": {
@@ -864,9 +878,54 @@
         "accidents_with_severe",
         "severe_injuries",
         "deaths",
-        "injuries"
+        "injuries",
+        "known_victims"
       ],
       "type": "string"
+    },
+    "MetricEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "metric": {
+          "$ref": "#/$defs/Metric"
+        },
+        "definition": {
+          "title": "Definition",
+          "type": "string"
+        },
+        "coverage": {
+          "$ref": "#/$defs/Coverage"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Warnings",
+          "type": "array"
+        },
+        "total": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Total"
+        }
+      },
+      "required": [
+        "metric",
+        "definition",
+        "coverage"
+      ],
+      "title": "MetricEvidence",
+      "type": "object"
     },
     "MetricWidget": {
       "additionalProperties": false,
@@ -918,6 +977,74 @@
       "title": "MetricWidget",
       "type": "object"
     },
+    "MultiChartType": {
+      "enum": [
+        "heatmap",
+        "grouped_bar_chart",
+        "stacked_bar_chart",
+        "scatter_chart",
+        "multi_line_chart"
+      ],
+      "type": "string"
+    },
+    "MultiChartWidget": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "dataset_id": {
+          "title": "Dataset Id",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "type": {
+          "$ref": "#/$defs/MultiChartType"
+        },
+        "series_keys": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8,
+          "title": "Series Keys",
+          "type": "array"
+        },
+        "series_assignment": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Series Assignment"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "dataset_id",
+        "type"
+      ],
+      "title": "MultiChartWidget",
+      "type": "object"
+    },
     "QuerySpec": {
       "additionalProperties": false,
       "properties": {
@@ -927,8 +1054,9 @@
             "timeseries",
             "distribution",
             "comparison",
-            "detail",
-            "overview"
+            "overview",
+            "multi_metric",
+            "cross_tab"
           ],
           "title": "Operation",
           "type": "string"
@@ -940,6 +1068,30 @@
         "group_by": {
           "$ref": "#/$defs/Dimension",
           "default": "road_uf"
+        },
+        "metrics": {
+          "items": {
+            "$ref": "#/$defs/Metric"
+          },
+          "maxItems": 2,
+          "title": "Metrics",
+          "type": "array"
+        },
+        "rank_each": {
+          "default": false,
+          "title": "Rank Each",
+          "type": "boolean"
+        },
+        "cross_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Dimension"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "filters": {
           "$ref": "#/$defs/Filters"
@@ -971,13 +1123,6 @@
           "maximum": 100,
           "minimum": 1,
           "title": "Limit",
-          "type": "integer"
-        },
-        "offset": {
-          "default": 0,
-          "maximum": 10000000,
-          "minimum": 0,
-          "title": "Offset",
           "type": "integer"
         },
         "sort": {
@@ -1136,48 +1281,6 @@
       "title": "StageEvent",
       "type": "object"
     },
-    "TableWidget": {
-      "additionalProperties": false,
-      "properties": {
-        "id": {
-          "title": "Id",
-          "type": "string"
-        },
-        "title": {
-          "title": "Title",
-          "type": "string"
-        },
-        "dataset_id": {
-          "title": "Dataset Id",
-          "type": "string"
-        },
-        "description": {
-          "default": "",
-          "title": "Description",
-          "type": "string"
-        },
-        "type": {
-          "const": "table",
-          "title": "Type",
-          "type": "string"
-        },
-        "columns": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Columns",
-          "type": "array"
-        }
-      },
-      "required": [
-        "id",
-        "title",
-        "dataset_id",
-        "type"
-      ],
-      "title": "TableWidget",
-      "type": "object"
-    },
     "UpsertAction": {
       "additionalProperties": false,
       "properties": {
@@ -1206,10 +1309,14 @@
           "area_chart": "#/$defs/ChartWidget",
           "bar_chart": "#/$defs/ChartWidget",
           "donut_chart": "#/$defs/ChartWidget",
+          "grouped_bar_chart": "#/$defs/MultiChartWidget",
+          "heatmap": "#/$defs/MultiChartWidget",
           "line_chart": "#/$defs/ChartWidget",
           "map_choropleth": "#/$defs/MapWidget",
           "metric": "#/$defs/MetricWidget",
-          "table": "#/$defs/TableWidget"
+          "multi_line_chart": "#/$defs/MultiChartWidget",
+          "scatter_chart": "#/$defs/MultiChartWidget",
+          "stacked_bar_chart": "#/$defs/MultiChartWidget"
         },
         "propertyName": "type"
       },
@@ -1221,7 +1328,7 @@
           "$ref": "#/$defs/ChartWidget"
         },
         {
-          "$ref": "#/$defs/TableWidget"
+          "$ref": "#/$defs/MultiChartWidget"
         },
         {
           "$ref": "#/$defs/MapWidget"

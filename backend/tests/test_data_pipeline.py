@@ -9,7 +9,7 @@ import duckdb
 import pytest
 from fixtures.data_helpers import source
 
-from road_safety.contracts import Filters, QuerySpec
+from road_safety.contracts import Filters
 from road_safety.data import ingestion
 from road_safety.data.ingestion import build_snapshot, fetch_sources, select_active_sources
 from road_safety.data.models import API_URL
@@ -30,12 +30,13 @@ def test_alias_successor_replaces_corrected_history(tmp_path: Path) -> None:
     snapshot = build_snapshot(tmp_path, [old, new])
     service = DataService(tmp_path)
     assert service.catalog().total_accidents == 1
-    dataset = service.query(QuerySpec(operation="detail"))
-    assert dataset.rows[0]["horario"] == "07:33:00"
     with duckdb.connect(
         str(tmp_path / "snapshots" / snapshot / "road_safety.duckdb"), read_only=True
     ) as connection:
         assert connection.execute("SELECT count(*) FROM raw.acidentes_csv").fetchone()[0] == 2
+        assert connection.execute(
+            "SELECT occurred_at::VARCHAR FROM analytics.acidentes"
+        ).fetchone() == ("07:33:00",)
     assert (tmp_path / old.path).read_bytes().decode("cp1252").find("00:00:00") > 0
 
 
@@ -77,13 +78,15 @@ def test_invalid_counts_stay_null_and_invalid_dates_are_quarantined(tmp_path: Pa
             {"n_da_ocorrencia": "3", "gravemente_feridos": "0"},
         ],
     )
-    build_snapshot(tmp_path, [inputs])
+    snapshot = build_snapshot(tmp_path, [inputs])
     service = DataService(tmp_path)
     assert service.catalog().total_accidents == 2
-    detail = service.query(QuerySpec(operation="detail"))
-    unknown = next(row for row in detail.rows if row["km"] is None)
-    assert unknown["gravemente_feridos"] is None
-    assert unknown["mortos"] is None
+    with duckdb.connect(
+        str(tmp_path / "snapshots" / snapshot / "road_safety.duckdb"), read_only=True
+    ) as connection:
+        assert connection.execute(
+            "SELECT gravemente_feridos, mortos FROM analytics.acidentes WHERE kilometer IS NULL"
+        ).fetchall() == [(None, None)]
     warnings = " ".join(service.catalog().warnings)
     assert "data inválida" in warnings
     assert "duplicatas exatas" in warnings
@@ -157,12 +160,14 @@ def test_antt_quoted_text_and_unquoted_numbers_parse_identically(tmp_path: Path)
     content = (header + "\n" + row).encode("cp1252")
     (tmp_path / descriptor.path).write_bytes(content)
     descriptor = replace(descriptor, sha256=hashlib.sha256(content).hexdigest())
-    build_snapshot(tmp_path, [descriptor])
-    result = DataService(tmp_path).query(QuerySpec(operation="detail"))
-    assert result.rows[0]["data"] == "2026-09-30"
-    assert result.rows[0]["horario"] == "04:21:00"
-    assert result.rows[0]["trecho"] == "BR-393/RJ"
-    assert result.rows[0]["km"] == 167.5
+    snapshot = build_snapshot(tmp_path, [descriptor])
+    with duckdb.connect(
+        str(tmp_path / "snapshots" / snapshot / "road_safety.duckdb"), read_only=True
+    ) as connection:
+        assert connection.execute(
+            "SELECT occurred_on::VARCHAR, occurred_at::VARCHAR, road_uf, kilometer "
+            "FROM analytics.acidentes"
+        ).fetchall() == [("2026-09-30", "04:21:00", "BR-393/RJ", 167.5)]
 
 
 def test_dictionary_two_digit_year_is_not_interpreted_as_year_26(tmp_path: Path) -> None:

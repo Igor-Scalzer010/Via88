@@ -1,6 +1,6 @@
 "use client";
 import dynamic from "next/dynamic";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo } from "react";
 import {
   BarChart,
   Bar,
@@ -14,10 +14,10 @@ import {
   Tooltip,
   ResponsiveContainer,
 } from "recharts";
-import { ExternalLink, GripVertical, Info, Pin, Table2, Trash2 } from "lucide-react";
+import { ExternalLink, GripVertical, Info, Pin, Trash2 } from "lucide-react";
 import type { Dataset, Widget } from "@/lib/contracts.generated";
 import { formatDate, formatMonth, number } from "@/lib/utils";
-import { DataTable } from "./data-table";
+import { AnalyticalChart, isAnalyticalChart } from "./analytical-charts";
 import { DonutChart } from "./donut-chart";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTrigger } from "./ui/dialog";
@@ -30,14 +30,20 @@ function formatWidgetText(text: string): string {
   return text
     .replace(
       /\bPeríodo \[(\d{4}-\d{2}-\d{2}), (\d{4}-\d{2}-\d{2})\)/g,
-      (_, start: string, end: string) =>
-        `Período de ${formatDate(start)} a ${formatDate(end)} (fim exclusivo)`,
+      (_, start: string, end: string) => `Período de ${formatDate(start)} a ${formatDate(end)}`,
     )
     .replace(/\b\d{4}-\d{2}-\d{2}\b/g, (date) => formatDate(date));
 }
 
+const coverageLabels = {
+  observed: "Observada",
+  partial: "Parcial",
+  none: "Indisponível",
+};
+
 export function Sources({ dataset }: { dataset: Dataset }) {
   const evidence = dataset.evidence;
+  const metricWarnings = new Set(dataset.metric_evidence.flatMap((metric) => metric.warnings));
   return (
     <div className="sources">
       <span className="eyebrow">EVIDÊNCIA DA ANÁLISE</span>
@@ -54,13 +60,15 @@ export function Sources({ dataset }: { dataset: Dataset }) {
         <div>
           <dt>Período consultado</dt>
           <dd>
-            {formatDate(evidence.start_date)} a {formatDate(evidence.end_date)} (fim exclusivo)
+            {formatDate(evidence.start_date)} a {formatDate(evidence.end_date)}
           </dd>
         </div>
-        <div>
-          <dt>Definição</dt>
-          <dd>{formatWidgetText(evidence.definition)}</dd>
-        </div>
+        {dataset.metric_evidence.length === 0 && (
+          <div>
+            <dt>Definição</dt>
+            <dd>{formatWidgetText(evidence.definition)}</dd>
+          </div>
+        )}
         <div>
           <dt>Registros encontrados</dt>
           <dd>{number.format(evidence.matched_rows)}</dd>
@@ -76,13 +84,41 @@ export function Sources({ dataset }: { dataset: Dataset }) {
           <dd className="mono">{evidence.snapshot_id}</dd>
         </div>
       </dl>
+      {dataset.metric_evidence.map((metric) => (
+        <section key={metric.metric}>
+          <h4>
+            {dataset.columns.find((column) => column.key === metric.metric)?.label ?? dataset.title}
+          </h4>
+          <dl>
+            <div>
+              <dt>Definição</dt>
+              <dd>{formatWidgetText(metric.definition)}</dd>
+            </div>
+            <div>
+              <dt>Cobertura</dt>
+              <dd>{coverageLabels[metric.coverage]}</dd>
+            </div>
+            <div>
+              <dt>Total conhecido no recorte</dt>
+              <dd>{metric.total === null ? "Sem informação" : number.format(metric.total)}</dd>
+            </div>
+          </dl>
+          {metric.warnings.map((warning) => (
+            <p className="notice" key={warning}>
+              {formatWidgetText(warning)}
+            </p>
+          ))}
+        </section>
+      ))}
       <h4>Recorte aplicado</h4>
       <pre>{JSON.stringify(dataset.query, null, 2)}</pre>
-      {evidence.warnings.map((warning) => (
-        <p className="notice" key={warning}>
-          {formatWidgetText(warning)}
-        </p>
-      ))}
+      {evidence.warnings
+        .filter((warning) => !metricWarnings.has(warning))
+        .map((warning) => (
+          <p className="notice" key={warning}>
+            {formatWidgetText(warning)}
+          </p>
+        ))}
       <p className="muted">
         O conjunto abrange rodovias federais concedidas acompanhadas pela ANTT. Contagens não
         representam taxas de risco sem dados de exposição ao tráfego.
@@ -107,7 +143,6 @@ export function WidgetCard({
   onRemove: () => void;
   onFilter: (dimension: string, key: string) => void;
 }) {
-  const [table, setTable] = useState(false);
   const selectUF = useCallback((uf: string) => onFilter("uf", uf), [onFilter]);
   const metric = widget.type === "metric";
   const title = formatWidgetText(widget.title);
@@ -169,17 +204,6 @@ export function WidgetCard({
               <Sources dataset={dataset} />
             </DialogContent>
           </Dialog>
-          {!metric && (
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label={table ? "Exibir gráfico" : "Exibir tabela"}
-              onClick={() => setTable(!table)}
-              aria-pressed={table}
-            >
-              <Table2 size={14} />
-            </Button>
-          )}
           <Button
             variant="ghost"
             size="icon"
@@ -198,24 +222,17 @@ export function WidgetCard({
         <div className="metric-body">
           <strong>{value === null ? "Sem informação" : number.format(value)}</strong>
           <p>{description}</p>
-          {(synthetic || pinned) && (
-            <span className="metric-footer">
-              {synthetic && "Demonstração"}
-              {synthetic && pinned && " · "}
-              {pinned && "Fixado"}
-            </span>
-          )}
+          {synthetic && <span className="metric-footer">Demonstração</span>}
         </div>
       ) : (
         <>
           <p className="widget-description">{description}</p>
           <div className="widget-visual">
-            {table || widget.type === "table" ? (
-              <DataTable
-                key={dataset.id}
-                dataset={dataset}
-                fields={widget.type === "table" ? widget.columns : undefined}
-              />
+            {!dataset.rows.length ||
+            (widget.type === "multi_line_chart" && !widget.series_keys.length) ? (
+              <p className="muted">Sem registros para este gráfico no recorte.</p>
+            ) : isAnalyticalChart(widget) ? (
+              <AnalyticalChart widget={widget} dataset={dataset} onSelect={onFilter} />
             ) : widget.type === "map_choropleth" ? (
               <GeoMap
                 dataset={dataset}
@@ -231,6 +248,12 @@ export function WidgetCard({
                 valueLabel={seriesLabel}
                 title={title}
                 formatLabel={formatCategory}
+                percentageTotal={
+                  widget.show_percentage
+                    ? dataset.metric_evidence.find(({ metric }) => metric === dataset.query.metric)
+                        ?.total
+                    : null
+                }
               />
             ) : widget.type === "bar_chart" ? (
               <ResponsiveContainer width="100%" height="100%">
@@ -338,12 +361,6 @@ export function WidgetCard({
               </ResponsiveContainer>
             )}
           </div>
-          <footer className="widget-footer">
-            <span>
-              {formatDate(dataset.evidence.start_date)} — {formatDate(dataset.evidence.end_date)}*
-            </span>
-            <span>{pinned ? "Fixado · " : ""}* fim exclusivo</span>
-          </footer>
         </>
       )}
     </article>

@@ -12,7 +12,9 @@ from langchain_openai import ChatOpenAI
 from openai import InternalServerError
 from pydantic import ValidationError
 
+from road_safety.agents import narrator as narrator_module
 from road_safety.agents import planner as planner_module
+from road_safety.agents.narrator import Narration, NarrationInput, OpenAINarrator
 from road_safety.agents.planner import AnalysisPlan, OpenAIPlanner, OutputTokenLimitError
 from road_safety.config import Settings
 from road_safety.contracts import Catalog, Filters
@@ -225,3 +227,36 @@ def test_call_limits_can_be_configured_from_environment(monkeypatch: pytest.Monk
     assert settings.openai_reasoning_effort == "none"
     assert settings.openai_max_retries == 1
     assert settings.openai_timeout_seconds == 45
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(4096, 768), (512, 512)])
+async def test_narrator_uses_one_bounded_responses_call(
+    monkeypatch: pytest.MonkeyPatch, configured: int, expected: int
+) -> None:
+    requests: list[httpx.Request] = []
+    text = "No recorte, {{f1}}."
+    analysis = NarrationInput("Quem lidera?", facts={"f1": "Minas Gerais registra 10 acidentes"})
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return provider_response(Narration(text=text).model_dump_json())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(
+            narrator_module, "ChatOpenAI", partial(ChatOpenAI, http_async_client=client)
+        )
+        settings = Settings(
+            _env_file=None,
+            openai_api_key="secret-test-key",
+            openai_model="gpt-6-luna",
+            openai_max_output_tokens=configured,
+            openai_max_retries=3,
+        )
+        result = await OpenAINarrator(settings).narrate(analysis, 2.5)
+    assert result.text == text
+    assert len(requests) == 1
+    assert requests[0].url.path == "/v1/responses"
+    assert requests[0].extensions["timeout"]["read"] == 2.5
+    payload = json.loads(requests[0].content)
+    assert payload["max_output_tokens"] == expected
+    assert payload["text"]["format"]["strict"] is True
