@@ -24,6 +24,7 @@ from road_safety.contracts import (
     Scalar,
 )
 from road_safety.data.aggregates import (
+    PARTIAL_YEARS_PREFIX,
     Row,
     group_labels,
     heatmap,
@@ -676,6 +677,34 @@ class DataService:
                         f"{concession}: {len(missing_months)} meses sem registros observados "
                         f"no período ({', '.join(missing_months[:5])})."
                     )
+        annual = spec.group_by == "year" and spec.operation in ("ranking", "timeseries")
+        if annual:
+            years = sorted({int(str(row["key"])) for row in rows})
+            partial_years = []
+            for year in years:
+                first_day, last_day = date(year, 1, 1), date(year, 12, 31)
+                sources = [
+                    (resource, minimum, maximum)
+                    for resource, _, minimum, maximum, _ in coverage_rows
+                    if minimum <= last_day and maximum >= first_day
+                ]
+                months_with_data = {
+                    month.month
+                    for resource, _, _ in sources
+                    for month in observed_months.get(resource, set())
+                    if month.year == year
+                }
+                if (
+                    start_date > first_day
+                    or end_date <= last_day
+                    or not any(minimum <= first_day for _, minimum, _ in sources)
+                    or not any(maximum >= last_day for _, _, maximum in sources)
+                    or len(months_with_data) < 12
+                ):
+                    partial_years.append(str(year))
+            if partial_years:
+                partial = True
+                warnings.append(PARTIAL_YEARS_PREFIX + ", ".join(partial_years) + ".")
         if partial:
             warnings.append(
                 "Datas sem registros podem refletir ausência de reporte; "
@@ -745,7 +774,11 @@ class DataService:
             coverage=primary.coverage,
             warnings=[*warnings, *primary.warnings],
         )
-        digest = hashlib.sha256((identifier + spec.model_dump_json()).encode()).hexdigest()[:20]
+        # Annual results gained calendar coverage evidence. Keep old saved results immutable.
+        version = "calendar-coverage-v1:" if annual else ""
+        digest = hashlib.sha256(
+            (version + identifier + spec.model_dump_json()).encode()
+        ).hexdigest()[:20]
         return Dataset(
             id=f"dataset_{digest}",
             snapshot_id=identifier,

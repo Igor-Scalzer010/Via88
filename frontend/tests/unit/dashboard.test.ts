@@ -76,6 +76,33 @@ describe("evidence-backed atomic dashboard", () => {
     ).toThrow("fixado");
     expect(first.dashboard.widgets.some((widget) => widget.id === "metric_test")).toBe(true);
   });
+  it("updates the data behind a pinned widget when filters are applied", () => {
+    const before = applyAnalysis(emptyDashboard(), [], result);
+    const [widget] = before.dashboard.widgets;
+    const filtered = {
+      ...result.datasets[0],
+      id: "dataset_filtered",
+      query: {
+        ...result.datasets[0].query,
+        filters: { ...result.datasets[0].query.filters, ufs: ["MG", "ES", "SP"] },
+      },
+    };
+    before.dashboard.pinned_widget_ids = [widget.id];
+    const refresh = {
+      ...result,
+      datasets: [filtered],
+      dashboard_actions: [{ action: "update", widget: { ...widget, dataset_id: filtered.id } }],
+    };
+    expect(() => applyAnalysis(before.dashboard, before.datasets, refresh)).toThrow("fixado");
+    const after = applyAnalysis(before.dashboard, before.datasets, refresh, {
+      refreshDashboard: true,
+    });
+    expect(after.dashboard.pinned_widget_ids).toEqual([widget.id]);
+    expect(after.dashboard.widgets).toEqual([
+      { ...widget, dataset_id: filtered.id },
+      before.dashboard.widgets[1],
+    ]);
+  });
   it("rejects mutation of an existing dataset id", () => {
     const first = applyAnalysis(emptyDashboard(), [], result);
     expect(() =>

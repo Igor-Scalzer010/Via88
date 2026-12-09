@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from road_safety.contracts import Metric, QuerySpec, Scalar
 
 type Row = dict[str, Scalar]
+PARTIAL_YEARS_PREFIX = "Anos civis com cobertura parcial no recorte: "
 
 WEEKDAYS = (
     "Segunda-feira",

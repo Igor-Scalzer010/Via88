@@ -228,7 +228,10 @@ export function WidgetCard({
         <>
           <p className="widget-description">{description}</p>
           <div className="widget-visual">
-            {isAnalyticalChart(widget) ? (
+            {!dataset.rows.length ||
+            (widget.type === "multi_line_chart" && !widget.series_keys.length) ? (
+              <p className="muted">Sem registros para este gráfico no recorte.</p>
+            ) : isAnalyticalChart(widget) ? (
               <AnalyticalChart widget={widget} dataset={dataset} onSelect={onFilter} />
             ) : widget.type === "map_choropleth" ? (
               <GeoMap

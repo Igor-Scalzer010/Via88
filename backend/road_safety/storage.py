@@ -31,6 +31,7 @@ class AnalysisContext(TypedDict, total=False):
     messages: list[dict[str, str]]
     dashboard_widgets: list[dict[str, object]]
     analyses: list[dict[str, object]]
+    latest_widget_ids: list[str]
 
 
 class RequestConflict(ValueError):
@@ -60,7 +61,14 @@ def parse_context(value: object) -> AnalysisContext:
     if not isinstance(history, list) or any(not isinstance(item, dict) for item in history):
         raise ValueError("Histórico de análises inválido.")
     result["analyses"] = history[-12:]
+    widget_ids = value.get("latest_widget_ids")
+    if isinstance(widget_ids, list) and all(isinstance(item, str) for item in widget_ids):
+        result["latest_widget_ids"] = widget_ids
     return result
+
+
+def changed_widget_ids(response: AnalysisResponse) -> list[str]:
+    return [action.widget.id for action in response.dashboard_actions if action.action != "remove"]
 
 
 def is_vehicle_breakdown(dataset: Dataset) -> bool:
@@ -194,9 +202,26 @@ class Storage:
             row = connection.execute(
                 "SELECT context FROM sessions WHERE id=?", (session_id,)
             ).fetchone()
-        if row is None:
-            raise KeyError(session_id)
-        return parse_context(json.loads(row[0]))
+            if row is None:
+                raise KeyError(session_id)
+            context = parse_context(json.loads(row[0]))
+            if "latest_widget_ids" not in context:
+                # Older sessions may have chat responses after the last chart change.
+                row = connection.execute(
+                    """
+                    SELECT payload FROM responses
+                    WHERE session_id=? AND EXISTS (
+                        SELECT 1 FROM json_each(payload, '$.dashboard_actions')
+                        WHERE json_extract(value, '$.action') IN ('add', 'update')
+                    )
+                    ORDER BY rowid DESC LIMIT 1
+                    """,
+                    (session_id,),
+                ).fetchone()
+                context["latest_widget_ids"] = (
+                    changed_widget_ids(AnalysisResponse.model_validate_json(row[0])) if row else []
+                )
+        return context
 
     def replay(self, session_id: str, request_id: str, fingerprint: str) -> AnalysisResponse | None:
         with self._connect() as connection:
@@ -232,8 +257,10 @@ class Storage:
         context: AnalysisContext,
         fingerprint: str,
         question: str | None = None,
+        *,
+        refresh_dashboard: bool = False,
     ) -> AnalysisResponse:
-        """Atomically save a validated response and apply its unpinned widget actions."""
+        """Atomically save a response and apply its dashboard actions."""
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             previous = connection.execute(
@@ -267,7 +294,7 @@ class Storage:
             pinned = set(session.dashboard.pinned_widget_ids)
             for action in response.dashboard_actions:
                 target_id = action.widget_id if action.action == "remove" else action.widget.id
-                if target_id in pinned:
+                if target_id in pinned and not (refresh_dashboard and action.action == "update"):
                     raise ValueError("O agente não pode alterar widgets fixados.")
                 if action.action == "update" and target_id not in widgets:
                     raise ValueError("O gráfico a ser atualizado não está no painel.")
@@ -284,13 +311,9 @@ class Storage:
             validate_dashboard(dashboard, session.datasets)
             session.dashboard = dashboard
             session.latest_analysis = response
-            editing = any(action.action == "update" for action in response.dashboard_actions)
-            if (
-                response.status == "complete"
-                and response.datasets
-                and context.get("filters")
-                and not editing
-            ):
+            if not refresh_dashboard and (changed := changed_widget_ids(response)):
+                context["latest_widget_ids"] = changed
+            if question is None and response.status == "complete" and context.get("filters"):
                 session.active_filters = Filters.model_validate(context["filters"])
             if question is not None:
                 session.messages.extend(

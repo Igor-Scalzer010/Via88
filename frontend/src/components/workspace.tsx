@@ -98,13 +98,15 @@ export function Workspace() {
     current.current = next;
     setView(next);
   }
-  const acceptAnalysis = useCallback((response: Response, appendMessage = false) => {
+  const acceptAnalysis = useCallback((response: Response, fromChat = false) => {
     const existing = current.current;
     if (!existing || response.session_id !== existing.session.id) return;
-    const applied = applyAnalysis(existing.dashboard, existing.datasets, response);
+    const applied = applyAnalysis(existing.dashboard, existing.datasets, response, {
+      refreshDashboard: !fromChat,
+    });
     const messages = [...existing.session.messages];
     if (
-      appendMessage &&
+      fromChat &&
       response.answer &&
       !messages.some((message) => message.analysis_id === response.analysis_id)
     )
@@ -114,11 +116,8 @@ export function Workspace() {
         content: response.answer,
         analysis_id: response.analysis_id,
       });
-    const editedChart = response.dashboard_actions.some((action) => action.action === "update");
     const resultFilters =
-      response.status === "complete" && !editedChart
-        ? response.datasets[0]?.query.filters
-        : undefined;
+      response.status === "complete" && !fromChat ? response.datasets[0]?.query.filters : undefined;
     const next = {
       session: {
         ...existing.session,
@@ -264,6 +263,7 @@ export function Workspace() {
           body: JSON.stringify(nextFilters),
         });
         acceptAnalysis(response);
+        if (response.status !== "complete") setError(response.answer);
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : "Não foi possível aplicar os filtros.");
       } finally {

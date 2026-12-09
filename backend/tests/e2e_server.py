@@ -28,18 +28,61 @@ class AcceptancePlanner:
         filters: Filters,
         catalog: Catalog,
     ) -> AnalysisPlan:
-        if "adicione" in question.casefold():
+        if "qual foi o ano" in question.casefold():
             return AnalysisPlan(
-                append_chart=True,
+                queries=[QuerySpec(operation="ranking", group_by="year")],
+            )
+        if question.startswith("Monte um novo dashboard com 2 gráficos"):
+            scope = Filters(ufs=["ES", "SP", "BA"])
+            return AnalysisPlan(
+                dashboard_mode="replace",
                 queries=[
                     QuerySpec(
-                        operation="cross_tab", group_by="weekday", cross_by="hour", filters=filters
-                    )
+                        operation="cross_tab", group_by="uf", cross_by="month", filters=scope
+                    ),
+                    QuerySpec(operation="timeseries", group_by="month", filters=scope),
                 ],
-                views=[PlannedView(query_index=0, type="heatmap")],
+                views=[
+                    PlannedView(query_index=0, type="multi_line_chart"),
+                    PlannedView(query_index=1, type="line_chart"),
+                ],
+            )
+        if question.startswith("Monte um novo dashboard"):
+            # Reproduce the model proposing an append for the explicit replacement.
+            scope = Filters(ufs=["SP", "ES", "BA"])
+            return AnalysisPlan(
+                dashboard_mode="append",
+                expected_chart_count=3,
+                queries=[
+                    QuerySpec(
+                        operation="cross_tab", group_by="uf", cross_by="month", filters=scope
+                    ),
+                    QuerySpec(operation="distribution", group_by="accident_type", filters=scope),
+                    QuerySpec(operation="ranking", group_by="uf", filters=scope),
+                ],
+                views=[
+                    PlannedView(query_index=0, type="multi_line_chart"),
+                    PlannedView(query_index=1, type="donut_chart"),
+                    PlannedView(query_index=2, type="bar_chart"),
+                ],
+            )
+        if "adicione" in question.casefold():
+            return AnalysisPlan(
+                dashboard_mode="append",
+                expected_chart_count=2,
+                queries=[
+                    QuerySpec(operation="cross_tab", group_by="weekday", cross_by="hour"),
+                    QuerySpec(operation="ranking", group_by="uf", filters=Filters(ufs=["SP"])),
+                ],
+                views=[
+                    PlannedView(query_index=0, type="heatmap"),
+                    PlannedView(query_index=1, type="bar_chart"),
+                ],
             )
         follow_up = "desses" in question.casefold()
         return AnalysisPlan(
+            dashboard_mode="replace",
+            answer_mode="insight",
             queries=[
                 QuerySpec(
                     operation="ranking",
@@ -58,6 +101,9 @@ class AcceptanceNarrator:
     """Exercise factual substitution and paragraph rendering without external requests."""
 
     async def narrate(self, analysis: NarrationInput, timeout_seconds: float) -> Narration:
+        if analysis.mode == "direct":
+            result, scope = analysis.direct_refs
+            return Narration(text=f"{{{{{result}}}}}. Recorte consultado: {{{{{scope}}}}}.")
         first, *rest = analysis.insights
         extra = f" {{{{{rest[0]}}}}}." if rest else ""
         return Narration(

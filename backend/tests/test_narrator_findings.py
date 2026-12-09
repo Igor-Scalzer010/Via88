@@ -8,9 +8,10 @@ from road_safety.agents.narrator import (
     Narration,
     brief_answer,
     build_narration,
+    local_answer,
     resolve_narration,
 )
-from road_safety.contracts import Dataset, Evidence, MetricEvidence, QuerySpec, Scalar
+from road_safety.contracts import Dataset, Evidence, Filters, MetricEvidence, QuerySpec, Scalar
 
 
 def result(
@@ -73,9 +74,58 @@ def test_monthly_synthesis_and_fallback_explain_the_same_two_findings() -> None:
         assert "Dezembro de 2024 foi o pico observado" in first
         assert "Minas Gerais (1.718), Rio de Janeiro (1.459), Paraná (862)" in first
         assert "Rio de Janeiro (14.610), Minas Gerais (14.477), Paraná (8.050)" in second
-    assert "cobertura parcial" in brief_answer([dataset])
+        assert "cobertura parcial" not in answer
     with pytest.raises(InvalidNarration, match="insufficient_findings"):
         resolve_narration(Narration(text=f"{{{{{peak}}}}}."), analysis)
+
+
+def test_panel_insight_explains_the_weekly_pattern_and_monthly_totals() -> None:
+    filters = Filters(ufs=["MG", "PR", "RJ"])
+    rows = monthly_rows()
+    november, december = [
+        row for row in rows if row["key"] == "RJ" and row["series_key"] in ("2024-11", "2024-12")
+    ]
+    november["value"], december["value"] = december["value"], november["value"]
+    monthly = result(
+        QuerySpec(operation="cross_tab", group_by="uf", cross_by="month", filters=filters),
+        rows,
+    )
+    heatmap = result(
+        QuerySpec(operation="cross_tab", group_by="weekday", cross_by="hour", filters=filters),
+        [
+            {"key": day, "label": label, "series_key": hour, "series_label": hour, "value": value}
+            for day, label, hour, value in [
+                ("5", "Sexta-feira", "10:00", 40),
+                ("5", "Sexta-feira", "18:00", 45),
+                ("7", "Domingo", "00:00", 60),
+                ("7", "Domingo", "12:00", None),
+            ]
+        ],
+    )
+    analysis = build_narration(
+        "Qual insight conseguimos tirar com esses gráficos no painel?",
+        [monthly, heatmap],
+        dashboard=True,
+    )
+    monthly_section, heatmap_section = local_answer(analysis).split("\n\n")
+    assert "dos 37.137 acidentes nas UFs exibidas" in monthly_section
+    assert "período de 01/01/2024 a 01/01/2025" in monthly_section
+    assert "UF MG, PR, RJ" in monthly_section
+    assert "sexta-feira teve o maior total de acidentes (85), à frente de domingo (60)" in (
+        heatmap_section
+    )
+    assert "60 acidentes (Domingo, 00:00)" in heatmap_section
+    assert "cobertura parcial" not in monthly_section + heatmap_section
+
+    (monthly_peak, monthly_total), (weekday_pattern, hourly_peak) = analysis.dashboard_refs
+    pair_of_peaks = Narration(text=f"{{{{{monthly_peak}}}}}.\n\n{{{{{hourly_peak}}}}}.")
+    with pytest.raises(InvalidNarration, match="insufficient_findings"):
+        resolve_narration(pair_of_peaks, analysis)
+    synthesis = Narration(text=f"{{{{{monthly_total}}}}}.\n\n{{{{{weekday_pattern}}}}}.")
+    answer = resolve_narration(synthesis, analysis)
+    assert "dos 37.137 acidentes nas UFs exibidas" in answer
+    assert "sexta-feira teve o maior total" in answer
+    assert "cobertura parcial" not in answer
 
 
 def test_dashboard_compares_peaks_across_the_common_months_and_groups() -> None:
@@ -209,3 +259,5 @@ def test_single_metric_has_no_minimum_paragraph_count() -> None:
     answer = resolve_narration(Narration(text="{{f2}}."), analysis)
     assert answer.startswith("O recorte registra 3 acidentes.")
     assert "\n\n" not in answer
+    dashboard = build_narration("O que mostra o painel?", [dataset], dashboard=True)
+    assert local_answer(dashboard).count("01/01/2024") == 1

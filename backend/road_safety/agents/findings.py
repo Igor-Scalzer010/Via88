@@ -39,6 +39,7 @@ type LabeledValue = tuple[str, Value]
 class Finding:
     text: str
     share: bool = False
+    context: bool = False
 
 
 def format_number(value: Value) -> str:
@@ -116,12 +117,14 @@ def _monthly_peaks(total: Dataset, severe: Dataset) -> Finding | None:
         return Finding(
             f"{scope}, os dois picos coincidiram em {total_month}, com "
             f"{format_number(total_peak)} acidentes e {format_number(severe_peak)} "
-            "acidentes com feridos graves"
+            "acidentes com feridos graves",
+            context=True,
         )
     return Finding(
         f"{scope}, o pico geral foi em {total_month}, com {format_number(total_peak)} "
         f"acidentes. Já o pico de acidentes com feridos graves foi em {severe_month}, "
-        f"com {format_number(severe_peak)} ocorrências"
+        f"com {format_number(severe_peak)} ocorrências",
+        context=True,
     )
 
 
@@ -132,6 +135,7 @@ def _share(label: str, value: Value, total: Value | None, metric: str) -> Findin
         f"{label} responde por {format_number(value)} de {format_number(total)} "
         f"{metric} ({format_number(100 * value / total)}%)",
         share=True,
+        context=True,
     )
 
 
@@ -172,7 +176,8 @@ def _monthly_findings(dataset: Dataset) -> list[Finding]:
         findings.append(
             Finding(
                 f"{_month_label(peak_month).capitalize()} foi o pico observado de {metric} "
-                f"em cada grupo comparado: {_list_values(peaks)}"
+                f"em cada grupo comparado: {_list_values(peaks)}",
+                context=True,
             )
         )
     else:
@@ -197,12 +202,19 @@ def _monthly_findings(dataset: Dataset) -> list[Finding]:
             if common == period
             else (f"dos {len(common)} meses com observações em todos os grupos")
         )
-        findings.append(
-            Finding(
-                f"No acumulado {scope}, os maiores valores de {metric} "
-                f"foram registrados por {_list_values(totals[:5])}"
-            )
+        summary = (
+            f"No acumulado {scope}, os maiores valores de {metric} "
+            f"foram registrados por {_list_values(totals[:5])}"
         )
+        leader, count = totals[0]
+        total = sum(value for _, value in totals)
+        share = dataset.query.group_by == "uf" and 0 < count <= total and count > totals[1][1]
+        if share:
+            summary += (
+                f". {leader} representa {format_number(100 * count / total)}% "
+                f"dos {format_number(total)} {metric} nas UFs exibidas"
+            )
+        findings.append(Finding(summary, share=share, context=True))
         return findings
 
     # Adjacent returned rows can straddle a missing month. Compare calendar neighbors only.
@@ -220,7 +232,8 @@ def _monthly_findings(dataset: Dataset) -> list[Finding]:
             Finding(
                 f"A maior mudança entre meses consecutivos observados{series_scope} "
                 f"foi de {format_number(previous)} {metric} em {_month_label(start)} para "
-                f"{format_number(current)} em {_month_label(end)}"
+                f"{format_number(current)} em {_month_label(end)}",
+                context=True,
             )
         )
     return findings
@@ -253,14 +266,16 @@ def _comparison_findings(dataset: Dataset, metric: str) -> list[Finding]:
                 f"{label} teve o maior {direction} em {metric} "
                 "entre os grupos comparáveis retornados: "
                 f"de {format_number(previous)} no período de referência para "
-                f"{format_number(current)} no período atual{percentage}"
+                f"{format_number(current)} no período atual{percentage}",
+                context=True,
             )
         )
     if not findings:
         findings.append(
             Finding(
                 f"As contagens de {metric} ficaram iguais nos dois períodos "
-                "entre os grupos comparáveis retornados"
+                "entre os grupos comparáveis retornados",
+                context=True,
             )
         )
     return findings
@@ -296,12 +311,52 @@ def _group_findings(
             Finding(
                 f"{leader} e {other} estão separados por "
                 f"{format_number(abs(value - next_value))} {metric} "
-                f"({format_number(value)} ante {format_number(next_value)}, respectivamente)"
+                f"({format_number(value)} ante {format_number(next_value)}, respectivamente)",
+                context=True,
             )
         )
     if share := _share(leader, value, total, metric):
         findings.append(share)
     return findings
+
+
+def _weekday_hour_findings(dataset: Dataset, metric: str) -> list[Finding]:
+    """Distinguish the busiest day in the observed totals from the busiest hourly cell."""
+    daily: dict[str, Value] = defaultdict(int)
+    cells: list[LabeledValue] = []
+    for row in dataset.rows:
+        if (value := number(row.get("value"))) is not None:
+            day = str(row["label"])
+            daily[day] += value
+            cells.append((f"{day}, {row['series_label']}", value))
+    if not cells:
+        return []
+
+    peak = max(value for _, value in cells)
+    leaders = [label for label, value in cells if value == peak]
+    peak_count = f"{format_number(peak)} {metric}"
+    hourly = Finding(
+        f"A maior contagem em uma única faixa foi de {peak_count} ({leaders[0]})"
+        if len(leaders) == 1
+        else f"As faixas no topo empataram em {peak_count}: {', '.join(leaders[:3])}"
+    )
+    ranked = sorted(daily.items(), key=lambda item: item[1], reverse=True)
+    if len(ranked) < 2 or peak <= 0:
+        return [hourly]
+    (day, count), (next_day, next_count) = ranked[:2]
+    if count == next_count:
+        tied = [(label, value) for label, value in ranked if value == count]
+        daily_summary = (
+            f"Maiores totais por dia da semana empatados de {metric} com horário conhecido: "
+            f"{_list_values(tied[:3])}"
+        )
+    else:
+        daily_summary = (
+            f"Somando os horários com registros, {day.lower()} teve o maior total de {metric} "
+            f"({format_number(count)}), à frente de {next_day.lower()} "
+            f"({format_number(next_count)})"
+        )
+    return [Finding(daily_summary, context=True), hourly]
 
 
 def dataset_findings(dataset: Dataset, available: set[Metric]) -> list[Finding]:
@@ -314,6 +369,8 @@ def dataset_findings(dataset: Dataset, available: set[Metric]) -> list[Finding]:
         return _monthly_findings(dataset)
     if query.operation == "comparison":
         return _comparison_findings(dataset, metric)
+    if query.cross_by == "hour":
+        return _weekday_hour_findings(dataset, metric)
     if query.operation == "multi_metric":
         if query.rank_each or query.metrics[0] not in available:
             return []
@@ -380,9 +437,7 @@ def dataset_findings(dataset: Dataset, available: set[Metric]) -> list[Finding]:
 
     values = [
         (
-            f"{group_label(dataset, row)}, {row['series_label']}"
-            if query.cross_by == "hour"
-            else group_label(dataset, row),
+            group_label(dataset, row),
             value,
         )
         for row in dataset.rows

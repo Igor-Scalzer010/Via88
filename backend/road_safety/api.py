@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
+from road_safety.agents.dashboard import refresh_dashboard_actions
 from road_safety.agents.graph import (
     DashboardGraph,
     build_graph,
@@ -34,6 +35,7 @@ from road_safety.contracts import (
     Catalog,
     ChatRequest,
     Dashboard,
+    Dataset,
     ErrorEvent,
     Filters,
     Health,
@@ -119,6 +121,28 @@ def create_app(
                 "Reimporte os dados ou crie uma nova investigação.",
             ) from error
 
+    def refresh_dashboard_data(session: Session, total: Dataset) -> dict[str, Dataset]:
+        """Reapply the active scope to each saved query, sharing equivalent results."""
+        previous = {dataset.id: dataset.query for dataset in session.datasets}
+        filters = total.query.filters
+        cache = {total.query.model_dump_json(): total}
+        refreshed: dict[str, Dataset] = {}
+        for dataset_id in dict.fromkeys(widget.dataset_id for widget in session.dashboard.widgets):
+            original = previous[dataset_id]
+            comparison = original.comparison_filters
+            if comparison is not None:
+                comparison = filters.model_copy(
+                    update={"start_date": comparison.start_date, "end_date": comparison.end_date}
+                )
+            spec = original.model_copy(
+                update={"filters": filters, "comparison_filters": comparison}
+            )
+            key = spec.model_dump_json()
+            if key not in cache:
+                cache[key] = service.query(spec, total.snapshot_id)
+            refreshed[dataset_id] = cache[key]
+        return refreshed
+
     @application.get("/api/health", response_model=Health)
     def health() -> Health:
         return Health(
@@ -190,7 +214,11 @@ def create_app(
             )
             if not current_catalog.available or not current_catalog.snapshot_id:
                 return response
-            resolved_filters = filters or service.default_filters(current_catalog.snapshot_id)
+            resolved_filters = (
+                filters
+                or session.active_filters
+                or service.default_filters(current_catalog.snapshot_id)
+            )
             metrics: tuple[Metric, ...] = (
                 "accidents",
                 "accidents_with_severe",
@@ -223,16 +251,32 @@ def create_app(
                     ),
                 ]
             )
+            refreshing = bool(session.dashboard.widgets)
+            refreshed: dict[str, Dataset] = {}
             try:
-                datasets = [
-                    await asyncio.to_thread(service.query, spec, current_catalog.snapshot_id)
-                    for spec in specs
-                ]
+                total = await asyncio.to_thread(
+                    service.query, specs[0], current_catalog.snapshot_id
+                )
+                datasets = [total]
+                if total.evidence.matched_rows and refreshing:
+                    refreshed = await asyncio.to_thread(refresh_dashboard_data, session, total)
+                    datasets = list(
+                        {item.id: item for item in [total, *refreshed.values()]}.values()
+                    )
+                elif total.evidence.matched_rows:
+                    datasets.extend(
+                        [
+                            await asyncio.to_thread(
+                                service.query, spec, current_catalog.snapshot_id
+                            )
+                            for spec in specs[1:]
+                        ]
+                    )
             except ValueError as error:
                 raise HTTPException(
                     503, "Não foi possível consultar o snapshot. Verifique a importação."
                 ) from error
-            if not datasets or datasets[0].evidence.matched_rows == 0:
+            if total.evidence.matched_rows == 0:
                 response.datasets = datasets
                 response.evidence = [dataset.evidence for dataset in datasets]
                 response.answer = (
@@ -241,19 +285,21 @@ def create_app(
                     "não comprova ausência de acidentes."
                 )
                 return response
-            views = [PlannedView(query_index=index, type="metric") for index in range(4)]
-            views.extend(
-                [
+            if refreshing:
+                response.dashboard_actions.extend(refresh_dashboard_actions(session, refreshed))
+            else:
+                views = [
+                    *(PlannedView(query_index=index, type="metric") for index in range(4)),
                     PlannedView(query_index=4, type="line_chart"),
                     PlannedView(query_index=5, type="bar_chart"),
                     PlannedView(query_index=6, type="donut_chart"),
                     PlannedView(query_index=7, type="map_choropleth"),
                 ]
-            )
-            widgets = make_widgets(datasets, views)
+                response.dashboard_actions = replacement_actions(
+                    session, make_widgets(datasets, views)
+                )
             response.status = "complete"
             response.datasets = datasets
-            response.dashboard_actions = replacement_actions(session, widgets)
             response.evidence = [dataset.evidence for dataset in datasets]
             response.answer = brief_answer(datasets[:1])
             context.update(
@@ -264,7 +310,7 @@ def create_app(
                     "previous_queries": [],
                 }
             )
-            return storage().commit(response, context, request_id)
+            return storage().commit(response, context, request_id, refresh_dashboard=refreshing)
 
     @application.get("/api/sessions/{session_id}/overview", response_model=AnalysisResponse)
     async def get_overview(session_id: str) -> AnalysisResponse:
@@ -323,9 +369,7 @@ def create_app(
                         raise DataUnavailableError(
                             "Importe os dados da ANTT antes de consultar o agente."
                         )
-                    filters = body.filters
-                    if filters is None and context.get("filters"):
-                        filters = Filters.model_validate(context["filters"])
+                    filters = body.filters or session.active_filters
                     filters = filters or service.default_filters(current_catalog.snapshot_id)
                     result: dict[str, object] | None = None
                     async with asyncio.timeout(configuration.run_timeout_seconds) as timeout:

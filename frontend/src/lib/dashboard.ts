@@ -120,7 +120,6 @@ function validateAnalyticalWidget(widget: AnalyticalWidget, dataset: Dataset): v
   if (widget.type === "multi_line_chart") {
     const groups = new Set(dataset.rows.map((row) => row.key));
     if (
-      widget.series_keys.length < 1 ||
       widget.series_keys.length > 8 ||
       new Set(widget.series_keys).size !== widget.series_keys.length ||
       widget.series_keys.some((group) => !groups.has(group)) ||
@@ -185,6 +184,7 @@ export function applyAnalysis(
   dashboard: Dashboard,
   datasets: Dataset[],
   input: unknown,
+  { refreshDashboard = false }: { refreshDashboard?: boolean } = {},
 ): { dashboard: Dashboard; datasets: Dataset[]; response: Response } {
   const response = ResponseSchema.parse(input);
   if (response.status !== "complete" && response.dashboard_actions.length)
@@ -206,7 +206,8 @@ export function applyAnalysis(
     if (changed.has(id))
       throw new Error("Uma análise contém ações conflitantes para a mesma visualização.");
     changed.add(id);
-    if (pinned.has(id)) throw new Error("Uma análise não pode alterar um resultado fixado.");
+    if (pinned.has(id) && !(refreshDashboard && action.action === "update"))
+      throw new Error("Uma análise não pode alterar um resultado fixado.");
     if (action.action === "update" && !widgets.has(id))
       throw new Error("O gráfico a ser atualizado não está no painel.");
     if (action.action === "remove") widgets.delete(id);

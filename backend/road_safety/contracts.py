@@ -241,8 +241,8 @@ class MultiChartWidget(WidgetBase):
 
     @model_validator(mode="after")
     def check_series(self) -> "MultiChartWidget":
-        if bool(self.series_keys) != (self.type == "multi_line_chart"):
-            raise ValueError("Chaves de série são obrigatórias somente para linhas múltiplas.")
+        if self.series_keys and self.type != "multi_line_chart":
+            raise ValueError("Chaves de série se aplicam somente a linhas múltiplas.")
         if len(set(self.series_keys)) != len(self.series_keys):
             raise ValueError("Chaves de série precisam ser distintas.")
         return self
