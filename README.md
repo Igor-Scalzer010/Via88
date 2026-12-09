@@ -1,5 +1,8 @@
 # Via — Inteligência Rodoviária
 
+<img width="1889" height="906" alt="image" src="https://github.com/user-attachments/assets/7ae9afd8-63c5-4ab8-b433-f86c41284721" />
+<img width="1893" height="396" alt="image" src="https://github.com/user-attachments/assets/d9212879-e5a6-487d-997a-143482ad27e0" />
+
 Um ambiente de investigação dos acidentes registrados pelas concessionárias de
 rodovias federais na ANTT. Combine filtros, gráficos e perguntas em português;
 continue uma análise sem perder o recorte anterior e fixe resultados para comparar.
