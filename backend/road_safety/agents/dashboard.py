@@ -17,6 +17,7 @@ from road_safety.contracts import (
 from road_safety.storage import is_vehicle_breakdown
 
 DASHBOARD_INSPECTION_CLARIFICATION = "Quais gráficos do painel atual você quer analisar?"
+LEGACY_SPLIT_TITLE = re.compile(r" \(([1-9][0-9]{0,2})/(?:[2-9]|[1-9][0-9]{1,2})\)$")
 TITLE_LIST_SEPARATOR = re.compile(r"""(?:[\s,;.!?'“”"]|\be\b)*""")
 MONTHLY_TOTAL_TITLE = re.compile(r"\bacidentes?\s+por\s+m[eê]s\b")
 UF_SUM = re.compile(r"\b(?:é\s+(?:(?:a|uma)\s+)?soma|corresponde\s+à\s+soma|soma\s+os)\b")
@@ -44,7 +45,6 @@ def refresh_dashboard_actions(
 ) -> list[UpsertAction]:
     """Bind existing chart positions to the refreshed data, including split series."""
     previous = {dataset.id: dataset for dataset in session.datasets}
-    slots: dict[str, dict[str, int]] = defaultdict(dict)
     groups: dict[str, list[str]] = {}
     actions: list[UpsertAction] = []
     for widget in session.dashboard.widgets:
@@ -58,11 +58,20 @@ def refresh_dashboard_actions(
             if widget.title == previous_title:
                 changes["title"] = f"{dataset.title} — soma dos {len(dataset.rows)} grupos exibidos"
         if isinstance(widget, MultiChartWidget) and widget.type == "multi_line_chart":
-            chart_slots = slots[widget.dataset_id]
-            start = chart_slots.setdefault(widget.title, len(chart_slots)) * 8
             if dataset.id not in groups:
                 groups[dataset.id] = list(dict.fromkeys(str(row["key"]) for row in dataset.rows))
-            changes["series_keys"] = groups[dataset.id][start : start + 8]
+            available = groups[dataset.id]
+            assignment = widget.series_assignment
+            # Legacy split charts kept their part number even when a filter hid all series.
+            if assignment is None and (legacy_part := LEGACY_SPLIT_TITLE.search(widget.title)):
+                start = (int(legacy_part[1]) - 1) * 8
+                assignment = widget.series_keys or available[start : start + 8]
+            changes["series_assignment"] = assignment or None
+            changes["series_keys"] = (
+                available[:8]
+                if assignment is None
+                else [key for key in assignment if key in available]
+            )
         actions.append(UpsertAction(action="update", widget=widget.model_copy(update=changes)))
     return actions
 

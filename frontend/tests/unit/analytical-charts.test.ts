@@ -10,6 +10,7 @@ const widget = (type: AnalyticalWidget["type"], series_keys: string[] = []): Ana
   title: "Resultados",
   type,
   series_keys,
+  series_assignment: null,
   dataset_id: dataset.id,
   description: "",
 });

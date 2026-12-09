@@ -1017,6 +1017,23 @@
           "maxItems": 8,
           "title": "Series Keys",
           "type": "array"
+        },
+        "series_assignment": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Series Assignment"
         }
       },
       "required": [

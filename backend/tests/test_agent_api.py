@@ -849,6 +849,47 @@ def test_monthly_views_split_selected_groups_into_charts_of_eight(data_dir: Path
     assert {row["key"] for row in session.datasets[0].rows} == set(states)
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "saved-before-assignment"])
+def test_filter_refresh_keeps_the_surviving_monthly_split(data_dir: Path, legacy: bool) -> None:
+    class MonthlyPlanner:
+        async def plan(
+            self, question: str, prior_context: AnalysisContext, filters: Filters, catalog: Catalog
+        ) -> AnalysisPlan:
+            return AnalysisPlan(
+                dashboard_mode="replace",
+                queries=[QuerySpec(operation="cross_tab", group_by="uf", cross_by="month")],
+                views=[PlannedView(query_index=0, type="multi_line_chart")],
+            )
+
+    filters = {"ufs": ["MG", "RJ", "PR", "SC", "SP", "ES", "MT", "MS", "GO"]}
+    with TestClient(create_app(settings_for(data_dir), MonthlyPlanner())) as client:
+        session_id = client.post("/api/sessions").json()["id"]
+        url = f"/api/sessions/{session_id}"
+        assert client.post(f"{url}/overview", json=filters).json()["status"] == "complete"
+        assert question(client, session_id, "criar evolução mensal")[-1][1]["status"] == "complete"
+
+        dashboard = client.get(url).json()["dashboard"]
+        _, surviving = dashboard["widgets"]
+        assert surviving["series_keys"] == ["SP"]
+        if legacy:
+            surviving.pop("series_assignment", None)
+        dashboard["widgets"] = [surviving]
+        assert client.patch(f"{url}/dashboard", json=dashboard).status_code == 200
+
+        for scope, expected in ((filters, ["SP"]), ({"ufs": ["MG"]}, []), (filters, ["SP"])):
+            applied = client.post(f"{url}/overview", json=scope)
+            assert applied.status_code == 200, applied.text
+            (action,) = applied.json()["dashboard_actions"]
+            updated = action["widget"]
+            assert action["action"] == "update" and updated["id"] == surviving["id"]
+            assert updated["title"] == surviving["title"]
+            assert updated["series_keys"] == expected
+            if legacy and not expected:
+                updated.pop("series_assignment")
+                dashboard["widgets"] = [updated]
+                assert client.patch(f"{url}/dashboard", json=dashboard).status_code == 200
+
+
 def test_inspects_saved_panel_and_preserves_session(data_dir: Path) -> None:
     class PanelPlanner:
         async def plan(

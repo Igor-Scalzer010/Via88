@@ -249,6 +249,7 @@ def make_widgets(datasets: list[Dataset], views: list[PlannedView] | None = None
                         MultiChartWidget(
                             type=widget_type,
                             series_keys=list(group),
+                            series_assignment=list(group) if len(groups) > 1 else None,
                             id=f"w_{uuid4().hex}",
                             title=title if len(groups) == 1 else f"{title} ({index}/{len(groups)})",
                             dataset_id=dataset.id,

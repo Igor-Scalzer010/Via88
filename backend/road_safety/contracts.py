@@ -238,13 +238,19 @@ class ChartWidget(WidgetBase):
 class MultiChartWidget(WidgetBase):
     type: MultiChartType
     series_keys: list[str] = Field(default_factory=list, max_length=8)
+    series_assignment: list[str] | None = Field(default=None, min_length=1, max_length=8)
 
     @model_validator(mode="after")
     def check_series(self) -> "MultiChartWidget":
-        if self.series_keys and self.type != "multi_line_chart":
+        if (self.series_keys or self.series_assignment) and self.type != "multi_line_chart":
             raise ValueError("Chaves de série se aplicam somente a linhas múltiplas.")
         if len(set(self.series_keys)) != len(self.series_keys):
             raise ValueError("Chaves de série precisam ser distintas.")
+        if self.series_assignment is not None and (
+            len(set(self.series_assignment)) != len(self.series_assignment)
+            or not set(self.series_keys).issubset(self.series_assignment)
+        ):
+            raise ValueError("As séries visíveis precisam pertencer à divisão original do gráfico.")
         return self
 
 
